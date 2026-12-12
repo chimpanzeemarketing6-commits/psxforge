@@ -30,6 +30,16 @@ export function validateProject(p) {
   if (p.titleMusic && soundIndex(sounds, p.titleMusic) < 0) add("warn", `Title music "${p.titleMusic}" doesn't exist.`, { game: true });
   sounds.forEach((snd, i) => {
     if (snd.kind === "melody" && !String(snd.notes || "").trim()) add("warn", `Melody "${snd.name}" has no notes.`, { sound: i });
+    if (snd.kind === "song") {
+      const tr = (snd.tracks || []).filter(t => String(t.notes || "").trim());
+      if (!tr.length) add("warn", `Song "${snd.name}" has no notes.`, { sound: i });
+      for (const t of tr) {
+        const ins = sounds.find(x => x.name === t.instrument);
+        if (!ins) add("warn", `Song "${snd.name}" uses missing instrument "${t.instrument || ""}".`, { sound: i });
+        else if (ins.kind === "song" || ins.kind === "cdda") add("error", `Song "${snd.name}" can't use "${ins.name}" as an instrument.`, { sound: i });
+      }
+    }
+    if (snd.kind === "cdda" && !snd.file) add("error", `CD audio "${snd.name}" has no file.`, { sound: i });
     if (sounds.findIndex(x => x.name === snd.name) !== i) add("error", `Two sounds are named "${snd.name}".`, { sound: i });
   });
 

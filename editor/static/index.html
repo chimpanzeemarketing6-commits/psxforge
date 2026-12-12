@@ -76,10 +76,14 @@
         <button id="btnAddSfx" title="New synthesized sound effect">+ Effect</button>
         <button id="btnAddMelody" title="New synthesized melody / music loop">+ Melody</button>
         <label class="filebtn" title="WAV, OGG or MP3; converted to mono">Import audio<input type="file" id="audioFile" accept="audio/*,.wav,.ogg,.mp3" hidden></label>
+        <button id="btnAddInstrument" title="New synthesized instrument for songs">+ Instrument</button>
+        <button id="btnAddSong" title="New sequenced song: up to 4 tracks of notes played with instruments">+ Song</button>
+        <label class="filebtn" title="Turn a MIDI file into a song">Import MIDI<input type="file" id="midiFile" accept=".mid,.midi,audio/midi" hidden></label>
+        <label class="filebtn" title="A CD audio track: full-quality music played by the CD drive, using no RAM">+ CD audio<input type="file" id="cdFile" accept="audio/*,.wav,.ogg,.mp3,.flac" hidden></label>
         <button id="btnMute" title="Mute sounds in play mode">Mute play</button>
       </div>
       <ul id="soundList" class="list"></ul>
-      <div class="help">Game events (jump, coin…) pick their sound in Game settings. Music and title music loop on their own SPU voice.</div>
+      <div class="help">Game events (jump, coin…) pick their sound in Game settings. Music and title music loop on their own SPU voices. Songs and CD audio use no SPU RAM for the music itself.</div>
     </section>
     <section id="tab-scripts" class="tab">
       <div class="sub">Scripts (PSXScript)</div>

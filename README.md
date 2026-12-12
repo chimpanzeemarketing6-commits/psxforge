@@ -150,6 +150,16 @@ func _on_enter(other):       # the player touched this object
 
 **Globals and saves:** `set_global(i, v)` and `get_global(i)` hold 32 numbers (0–31) that last from stage to stage, unlike object variables. They're good for unlocks, collected items and story flags. A new game clears them. `save_game()` writes the current stage, lives, coins, score and the 32 globals to the memory card and returns `true` if the card took it. `load_game()` restores them and jumps to the saved stage, returning `false` when there is no save. `has_save()` tells you whether one exists. See **Memory card saves** below.
 
+## Music: songs, MIDI and CD audio
+
+Short sounds and loops live in SPU RAM. For longer music there are two options that use almost none of it:
+
+- **Songs** (Audio tab, **+ Song**): up to 4 tracks of notes, each played by an *instrument*, which is any sound: a synth **+ Instrument**, an effect or an imported sample. Write notes as `C4 D#5 Bb3`, `-` for a rest and `:4` to hold for 4 steps (`E5:4`). **Tempo** is steps a minute (480 = sixteenth notes at 120 BPM). Each track plays one note at a time on its own SPU voice, pitched from the instrument's **Root note** (C4 for synth instruments). Only the instruments take SPU RAM; the notes cost 2 bytes each in main RAM.
+- **Import MIDI** turns a `.mid` file into a song: it picks the 4 busiest parts, skips drums (channel 10), quantizes to sixteenth notes and keeps the highest note of chords. **Replace from MIDI…** re-imports into an existing song and keeps its instruments.
+- **CD audio** (**+ CD audio**): a full-quality track played by the CD drive, with no RAM cost. The file is converted to 44.1 kHz stereo WAV and stored in the project folder's `cdaudio/`; exporting writes it to the disc as audio track 2, 3, …. In "Load data from CD" games the track stops while a stage loads and starts again after. **Download** doesn't include `cdaudio/`: copy that folder along with the project file.
+
+Songs and CD tracks work anywhere music does: scene music, title music, the `music` action and `play_music()` in scripts.
+
 ## Memory card saves
 
 Pick a **Memory card** mode in Game settings:
@@ -271,7 +281,8 @@ editor/static/          the GUI (no build step, no dependencies)
   js/importer.js        model import: OBJ/MTL, glTF/GLB, polygon reduction
   js/texture.js         image → 4bpp/16-colour texture quantiser
   js/validate.js        Problems-panel checks and unused-asset cleanup
-  js/audio.js           sound synthesizer (same as the exporter's), WebAudio playback, audio import
+  js/audio.js           sound synthesizer (same as the exporter's), song sequencer, WebAudio playback, audio import
+  js/midi.js            MIDI file reader and MIDI → song conversion
   js/vm.js              PSXScript virtual machine and scene-tree update (port of the C runtime's)
   js/scripting.js       script editor widget, highlighting, compiler client
   default_sounds.json   the built-in sound effects
@@ -296,7 +307,7 @@ builds/<name>/          generated C projects and build output
 - The PS1 has no depth buffer, so polygons are depth-sorted. Mark flat ground meshes as **Floor layer**, which built-in ground planes are by default, so objects on them are never cut off.
 - Triangles crossing the camera's near plane are dropped on hardware. Large surfaces should be subdivided, which the Ground primitive is. Tick **PS1-accurate clipping** to see this in the editor.
 - Up to 256 entities per scene.
-- Sounds live in the SPU's 512 KB of RAM (about 504 KB usable), ADPCM-compressed to roughly 3.5:1. Synthesized sounds use 11 kHz and imported audio up to 22 kHz, so a minute of imported music won't fit; keep music to short loops.
+- Sounds live in the SPU's 512 KB of RAM (about 504 KB usable), ADPCM-compressed to roughly 3.5:1. Synthesized sounds use 11 kHz and imported audio up to 22 kHz, so a minute of imported music won't fit: use a song or CD audio for longer music.
 
 ## Extending
 

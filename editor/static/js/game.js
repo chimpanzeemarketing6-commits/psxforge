@@ -612,6 +612,7 @@ export class Game {
   // One 60Hz frame.
   step(inp) {
     this.vmOpsLast = this.vmOps; this.vmOps = 0;
+    if (this.audio && this.audio.tick) this.audio.tick();   // songs step per frame (engine: music_update)
     this.frame++; this.timer++;
     this.hud = { texts: [], box: null, fade: 0 };
     const pressed = k => inp[k] && !this.prev[k];

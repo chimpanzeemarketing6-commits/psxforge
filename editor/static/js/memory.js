@@ -8,7 +8,7 @@
 // After a build, the exporter reports the exact figure from the .elf.
 import { usesCard } from "./game.js";
 import { compileScene, expandPools, animKeys } from "./compile.js";
-import { resolveSounds, soundBytes, SPU_RAM } from "./audio.js";
+import { resolveSounds, soundBytes, songNotes, SPU_RAM } from "./audio.js";
 
 export const KB = 1024;
 export const RAM_TOTAL = 2048 * KB;
@@ -18,7 +18,7 @@ export const RAM_USABLE = RAM_TOTAL - RAM_KERNEL - RAM_STACK;
 // engine.c + libpsn00b code, plus the engine's static buffers (2 x 96 KB
 // drawing packets, 2 x 8 KB ordering tables, script variables, entity state).
 // Measured: demo.elf text+data+bss minus scene_data.o.
-export const ENGINE_BYTES = 325092;
+export const ENGINE_BYTES = 327804;
 export const VRAM_TOTAL = 1024 * KB;
 const VRAM_FRAMEBUFFERS = 2 * 320 * 240 * 2;  // double-buffered 320x240, 16-bit
 const VRAM_FONT = 4 * 128 * 2 + 256 * 2;      // debug font (FntLoad) + its CLUT, approx.
@@ -26,7 +26,7 @@ const VRAM_TEXPAGE = 64 * 256 * 2;            // each texture gets one 4bpp page
 const SECTOR = 2048;
 
 // MIPS sizes (engine.h, checked with mipsel-gcc)
-const SZ = { face: 22, vert: 8, mesh: 16, tex: 12, snd: 12, action: 10, func: 4, script: 32, ent: 52, scene: 96, game: 88, anim: 12, key: 16, blob: 8, ptr: 4 };
+const SZ = { face: 22, vert: 8, mesh: 16, tex: 12, snd: 20, song: 44, action: 10, func: 4, script: 32, ent: 52, scene: 96, game: 88, anim: 12, key: 16, blob: 8, ptr: 4 };
 const a4 = n => (n + 3) & ~3;
 const str = s => a4(new TextEncoder().encode(s || "").length + 1);
 const tris = m => (m.faces || []).reduce((n, f) => n + Math.max(0, (f.v || []).length - 2), 0);
@@ -46,6 +46,11 @@ export function memoryEstimate(project, scripts = []) {
   parts.meshes += SZ.mesh * meshes.length;
   parts.textures += SZ.tex * textures.length;
   parts.sounds += SZ.snd * sounds.length;
+  // songs stay in the program in both modes: PFSong + 2 bytes a note
+  for (const s of sounds) if (s.kind === "song") {
+    parts.sounds += SZ.song;
+    for (const t of (s.tracks || []).slice(0, 4)) { const n = songNotes(t.notes).length; if (n) parts.sounds += a4(2 * n); }
+  }
   let packMax = 0;
   if (!disc) {
     for (const m of meshes) { const b = meshBytes(m); parts.meshes += b.v + b.f; }

@@ -92,11 +92,16 @@ CdlFILE *CdSearchFile(CdlFILE *loc, const char *name) {
 	CdIntToPos(FAKE_LBA0, &loc->pos);
 	return loc;
 }
+static int cd_plays;
 int CdControl(CdlCommand cmd, const void *param, uint8_t *result) {
-	(void)result;
 	if (cmd == CdlSetloc) cd_pos = CdPosToInt((const CdlLOC *)param);
+	if (cmd == CdlPlay) cd_plays++;
+	/* a fake disc: data track + 98 audio tracks, one a minute */
+	if (cmd == CdlGetTN && result) { result[1] = 0x01; result[2] = 0x99; }
+	if (cmd == CdlGetTD && result) { int t = bcd(*(const uint8_t *)param); result[1] = (uint8_t)(((t / 10) << 4) | (t % 10)); result[2] = 0; }
 	return 1;
 }
+CdlCB CdAutoPauseCallback(CdlCB func) { (void)func; return 0; }
 static int cd_reads;
 int CdRead(int sectors, uint32_t *buf, int mode) {
 	(void)mode;
@@ -210,6 +215,7 @@ static void dump_spu(void) {
 		fprintf(stderr, "SPU %d @%x %u %08x\n", i, a, n, a ? fnv(2166136261u, spu_ram + a, n) : 0);
 	}
 	fprintf(stderr, "CD reads %d\n", cd_reads);
+	fprintf(stderr, "CD audio plays %d\n", cd_plays);
 	fprintf(stderr, "card writes %d\n", card_writes);
 }
 

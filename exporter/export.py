@@ -256,9 +256,54 @@ def synth_melody(d, rate):
     return out or [0.0] * 28
 
 
+C4_HZ = 261.6255653005986      # instruments are synthesized at C4 (MIDI 60)
+
+
+def note_midi(tok):
+    """'C#5' -> 73, or None for a rest / anything else."""
+    m = re.fullmatch(r"([A-Ga-g])([#b]?)(-?\d)?", tok)
+    if not m:
+        return None
+    n = NOTE_INDEX[m.group(1).upper()] + (1 if m.group(2) == "#" else -1 if m.group(2) == "b" else 0)
+    octave = int(m.group(3)) if m.group(3) else 4
+    return clamp(12 * (octave + 1) + n, 1, 127)
+
+
+def song_notes(text):
+    """A song track: 'C4 E4:2 - G4:4' -> [(midi or 0, steps)]. ':n' holds a
+    note (or rest: '-', '.', 'r') for n steps. (Mirrored in audio.js.)"""
+    out = []
+    for tok in str(text or "").split():
+        tok, _, mul = tok.partition(":")
+        try:
+            k = int(mul) if mul else 1
+        except ValueError:
+            k = 1
+        out.append((note_midi(tok) or 0, clamp(k, 1, 255)))
+    return out
+
+
+def sound_root(snd):
+    """MIDI note a sound plays at its own sample rate, when used as a song
+    instrument. (Mirrored in audio.js.)"""
+    r = note_midi(str(snd.get("root") or ""))
+    if r:
+        return r
+    if snd.get("kind") == "sfx":
+        f = max(20.0, float(snd.get("freq", 440)))
+        return clamp(jround(69 + 12 * math.log2(f / 440.0)), 1, 127)
+    return 60
+
+
 def sound_pcm(snd):
     """Returns (int16 samples, rate) for a sound definition."""
     kind = snd.get("kind", "sfx")
+    if kind in ("song", "cdda"):
+        return [], SYNTH_RATE
+    if kind == "instrument":
+        d = dict(snd, freq=C4_HZ, freqEnd=C4_HZ, arp=None, dur=snd.get("dur", 0.6))
+        fl = synth_sfx(d, SYNTH_RATE)
+        return [clamp(jround(x * 29000), -32768, 32767) for x in fl], SYNTH_RATE
     if kind == "pcm":
         raw = base64.b64decode(snd.get("data", ""))
         n = len(raw) // 2
@@ -343,6 +388,43 @@ def sound_index(sounds, ref):
         if s.get("name") == ref:
             return i
     return -1
+
+
+SONG_TRACKS = 4
+
+
+def export_song(snd, idx, sounds, warnings):
+    """C for a sequenced song: note tables + PFSong + its PFSound entry."""
+    tracks = (snd.get("tracks") or [])[:SONG_TRACKS]
+    out, ptrs, counts, insts, vols, roots, length = [], [], [], [], [], [], 0
+    for t in range(SONG_TRACKS):
+        tr = tracks[t] if t < len(tracks) else None
+        notes = song_notes(tr.get("notes")) if tr else []
+        inst = sound_index(sounds, tr.get("instrument")) if tr else -1
+        if tr and inst < 0 and notes:
+            warnings.append(f"song '{snd.get('name')}' track {t + 1}: instrument '{tr.get('instrument')}' not found")
+        if inst >= 0 and sounds[inst].get("kind") in ("song", "cdda"):
+            warnings.append(f"song '{snd.get('name')}' track {t + 1}: a {sounds[inst].get('kind')} can't be an instrument")
+            inst = -1
+        if not notes:
+            inst = -1
+        if notes:
+            out.append(f"static const PFNote song{idx}_{t}[{len(notes)}] = {{ "
+                       + ", ".join(f"{{{n},{k}}}" for n, k in notes) + " };")
+            length = max(length, sum(k for _, k in notes))
+        ptrs.append(f"song{idx}_{t}" if notes else "0")
+        counts.append(len(notes))
+        insts.append(inst)
+        vols.append(clamp(int((tr or {}).get("volume", 100)), 0, 127))
+        roots.append(sound_root(sounds[inst]) if inst >= 0 else 60)
+    tempo = clamp(int(snd.get("tempo", 480)), 30, 3600)
+    out.append("static const PFSong song%d = { { %s }, { %s }, { %s }, { %s }, { %s }, %d, %d };" % (
+        idx, ", ".join(ptrs), ", ".join(map(str, counts)), ", ".join(map(str, insts)),
+        ", ".join(map(str, vols)), ", ".join(map(str, roots)), tempo, min(length, 65535)))
+    vol = clamp(int(snd.get("volume", 100)), 0, 127)
+    loop = 0 if snd.get("loop") is False else 1
+    entry = f"\t{{ 0, 0, 0, {vol}, {loop}, SND_SONG, 0, 0, &song{idx} }}"
+    return "\n".join(out), entry
 
 
 def export_sound(snd, idx, disc=False):
@@ -801,7 +883,23 @@ def generate_scene_data(project):
         mesh_entries.append(e)
     sounds, sfx = resolve_sounds(project)
     snd_entries, snd_bytes = [], 0
+    cd_track = 1                  # track 1 is the data track
     for i, snd in enumerate(sounds):
+        kind = snd.get("kind")
+        if kind in ("song", "cdda"):
+            if kind == "song":
+                c, e = export_song(snd, i, sounds, warnings)
+                parts.append(c)
+            else:
+                cd_track += 1
+                if cd_track > 99:
+                    raise ExportError("a CD holds at most 98 audio tracks")
+                vol = clamp(int(snd.get("volume", 100)), 0, 127)
+                e = f"\t{{ 0, 0, 0, {vol}, {0 if snd.get('loop') is False else 1}, SND_CDDA, {cd_track}, 0, 0 }}"
+            if disc:
+                snd_blobs.append(b"")
+            snd_entries.append(e)
+            continue
         d, e, n = export_sound(snd, i, disc)
         (snd_blobs if disc else parts).append(d)
         snd_entries.append(e)
@@ -1080,7 +1178,7 @@ ISO_TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
 			<file name="{exe}.EXE"	type="data" source="{exe_lower}.exe" />{gamedat}
 			<dummy sectors="1024"/>
 		</directory_tree>
-	</track>
+	</track>{audio}
 </iso_project>
 """
 
@@ -1089,9 +1187,59 @@ GAMEDAT_ISO = '\n\t\t\t<file name="GAME.DAT"\ttype="data" source="${PROJECT_SOUR
 SYSTEM_CNF = "BOOT=cdrom:\\{exe}.EXE;1\r\nTCB=4\r\nEVENT=10\r\nSTACK=801FFFF0\r\n"
 
 
-def export_project(project, out_dir):
+CD_AUDIO_DIR = "cdaudio"     # in the project folder: files of the CD audio tracks
+
+
+def wav_format(path):
+    """(rate, channels, bits) of a WAV file, or None if it isn't one."""
+    with open(path, "rb") as f:
+        head = f.read(4096)
+    if head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+        return None
+    i = 12
+    while i + 8 <= len(head):
+        cid, n = head[i:i + 4], struct.unpack("<I", head[i + 4:i + 8])[0]
+        if cid == b"fmt " and i + 24 <= len(head):
+            _, ch, rate, _, _, bits = struct.unpack("<HHIIHH", head[i + 8:i + 24])
+            return rate, ch, bits
+        i += 8 + n + (n & 1)
+    return None
+
+
+def copy_cd_audio(project, project_dir, out_dir):
+    """Copy the CD audio track files next to iso.xml and return the
+    <track> elements (tracks 2.. in the order of the sounds list)."""
+    sounds, _ = resolve_sounds(project)
+    tracks = [s for s in sounds if s.get("kind") == "cdda"]
+    dst = os.path.join(out_dir, CD_AUDIO_DIR)
+    if os.path.isdir(dst):
+        shutil.rmtree(dst)
+    if not tracks:
+        return ""
+    os.makedirs(dst)
+    xml = []
+    for k, snd in enumerate(tracks):
+        fn = os.path.basename(str(snd.get("file") or ""))
+        src = os.path.join(project_dir or "", CD_AUDIO_DIR, fn)
+        if not fn or not project_dir or not os.path.isfile(src):
+            raise ExportError(f"CD audio '{snd.get('name')}': file {CD_AUDIO_DIR}/{fn or '?'} not found in the project folder")
+        if fn.lower().endswith(".wav"):
+            fmt = wav_format(src)
+            if fmt != (44100, 2, 16):
+                raise ExportError(f"CD audio '{snd.get('name')}': {fn} must be a 44100 Hz 16-bit stereo WAV "
+                                  f"(it is {fmt[0]} Hz, {fmt[2]}-bit, {fmt[1]} channel(s))" if fmt else
+                                  f"CD audio '{snd.get('name')}': {fn} is not a valid WAV file")
+        name = f"track{k + 2:02d}{os.path.splitext(fn)[1].lower()}"
+        shutil.copy(src, os.path.join(dst, name))
+        xml.append(f'\n\t<track type="audio" source="${{PROJECT_SOURCE_DIR}}/{CD_AUDIO_DIR}/{name}"/>')
+    return "".join(xml)
+
+
+def export_project(project, out_dir, project_dir=None):
+    """project_dir: the project's folder, where CD audio files are found."""
     os.makedirs(out_dir, exist_ok=True)
     data, warnings, gamedat = generate_scene_data(project)
+    audio_xml = copy_cd_audio(project, project_dir, out_dir)
     gd_path = os.path.join(out_dir, "GAME.DAT")
     if gamedat is not None:
         with open(gd_path, "wb") as f:
@@ -1106,7 +1254,7 @@ def export_project(project, out_dir):
         f.write(CMAKE_TEMPLATE.format(exe=exe_lower))
     with open(os.path.join(out_dir, "iso.xml"), "w") as f:
         f.write(ISO_TEMPLATE.format(vol=sanitize_ident(project.get("name", "GAME"), 32), exe=exe, exe_lower=exe_lower,
-                                    gamedat=GAMEDAT_ISO if gamedat is not None else ""))
+                                    gamedat=GAMEDAT_ISO if gamedat is not None else "", audio=audio_xml))
     with open(os.path.join(out_dir, "system.cnf"), "w", newline="") as f:
         f.write(SYSTEM_CNF.format(exe=exe))
     for fn in ("engine.c", "engine.h"):
@@ -1241,7 +1389,7 @@ def main():
     with open(a.project) as f:
         project = json.load(f)
     try:
-        exe, warnings = export_project(project, a.out_dir)
+        exe, warnings = export_project(project, a.out_dir, os.path.dirname(os.path.abspath(a.project)))
         for w in warnings:
             print("warning:", w)
         print(f"exported to {a.out_dir}")

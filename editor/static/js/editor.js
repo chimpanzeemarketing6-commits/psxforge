@@ -1,7 +1,8 @@
 // PSXForge editor - main UI.
 import { PS1Renderer, W, H, GEOM_SCREEN, NEAR_Z } from "./render.js";
 import { compileAnims, animSample, animKeys, ANIM_MODES, compileMesh, compileScene, sceneTree, MAX_DEPTH, compileTexture, toEngine, fromEngine, BEHAVIORS, B, A, FLAG_HIDDEN, ACTIONS, CAM_MODES, SFX_EVENTS, soundIndex } from "./compile.js";
-import { AudioPlayer, loadDefaultSounds, defaultSounds, resolveSounds, sfxIndices, soundBytes, importAudioFile, SPU_RAM, WAVES } from "./audio.js";
+import { AudioPlayer, loadDefaultSounds, defaultSounds, resolveSounds, sfxIndices, soundBytes, importAudioFile, encodeCdAudio, songNotes, songLength, soundRoot, midiName, SPU_RAM, WAVES } from "./audio.js";
+import { parseMidi, midiToSong } from "./midi.js";
 import { PRIMITIVES, addCharacter, parseOBJ, demoProject, newEntity, newScene, defaultParams, proceduralTexture, makePlane, makeHero, makeFlag } from "./geometry.js";
 import { Game, scriptLoadPct } from "./game.js";
 import { prepareScript } from "./vm.js";
@@ -706,7 +707,7 @@ async function startPlay(fromTitle = false, spawn = null) {
   const scenes = compiledScenes(compiled);
   const { sounds } = resolveSounds(S.project);
   if (S.audio) S.audio.stop();
-  S.audio = new AudioPlayer(sounds);
+  S.audio = new AudioPlayer(sounds, { cdUrl: cdAudioUrl });
   S.audio.muted = localStorage.getItem("psxforge.mute") === "1";
   consoleClear(); S.printedThisRun = false;
   if (compiled.length) consoleLog(`▶ Play (${compiled.length} script${compiled.length > 1 ? "s" : ""})`, "info");
@@ -1296,14 +1297,25 @@ function uniqueSoundName(base) {
   while (names.has(n)) n = `${base}${k++}`;
   return n;
 }
-let previewPlayer = null;
+let previewPlayer = null, previewTimer = 0;
+const cdAudioUrl = file => `/api/project/${encodeURIComponent(S.name)}/cdaudio/${encodeURIComponent(file)}`;
 function previewSound(snd) {
-  if (previewPlayer) previewPlayer.stop();
-  previewPlayer = new AudioPlayer([snd]);
-  if (snd.loop) { previewPlayer.music(0); setTimeout(() => previewPlayer && previewPlayer.music(-1), 8000); }
-  else previewPlayer.play(0);
+  stopPreview();
+  // songs need their instruments: preview with the whole sound list
+  const { sounds } = resolveSounds(S.project);
+  const list = snd.kind === "song" ? sounds : [snd], i = snd.kind === "song" ? sounds.indexOf(snd) : 0;
+  previewPlayer = new AudioPlayer(list, { cdUrl: cdAudioUrl });
+  if (snd.kind === "song") {
+    previewPlayer.music(i);
+    previewTimer = setInterval(() => previewPlayer && previewPlayer.tick(), 1000 / 60);
+    const pl = previewPlayer; setTimeout(() => previewPlayer === pl && stopPreview(), 30000);
+  } else if (snd.loop || snd.kind === "cdda") { previewPlayer.music(i); setTimeout(() => previewPlayer?.musicIdx === i && previewPlayer.music(-1), 30000); }
+  else previewPlayer.play(i);
 }
-function stopPreview() { if (previewPlayer) { previewPlayer.stop(); previewPlayer = null; } }
+function stopPreview() {
+  clearInterval(previewTimer); previewTimer = 0;
+  if (previewPlayer) { previewPlayer.stop(); previewPlayer = null; }
+}
 function addSound(snd) {
   mutate(() => { const list = ownSounds(); snd.name = uniqueSoundName(snd.name); list.push(snd); S.sel = { kind: "sound", idx: list.length - 1 }; });
   switchTab("audio");
@@ -1320,13 +1332,95 @@ function renderSoundList() {
     ul.append(el("li", { class: S.sel.kind === "sound" && S.sel.idx === i ? "sel" : "", onclick: () => select("sound", i) },
       el("span", { class: "icon on", title: "Preview", onclick: ev => { ev.stopPropagation(); previewSound(snd); } }, "▶"),
       el("span", { class: "nm" }, snd.name),
-      el("span", { class: "tag" }, `${snd.kind === "pcm" ? "audio" : snd.kind}${snd.loop ? " ⟳" : ""} · ${(bytes / 1024).toFixed(1)}K`)));
+      el("span", { class: "tag" }, soundTag(snd, bytes))));
   });
   const pct = Math.min(100, Math.round(total / SPU_RAM * 100));
   $("#spuMeter").innerHTML = "";
   $("#spuMeter").append(el("div", { class: "bar" + (total > SPU_RAM ? " over" : "") }, el("span", { style: `width:${pct}%` })),
     el("small", {}, `SPU RAM ${(total / 1024).toFixed(0)} / ${(SPU_RAM / 1024).toFixed(0)} KB${"sounds" in S.project ? "" : " · built-in set"}`));
 }
+function soundTag(snd, bytes) {
+  if (snd.kind === "cdda") return `CD track${snd.loop !== false ? " ⟳" : ""} · ${fmtTime(snd.seconds || 0)}`;
+  if (snd.kind === "song") {
+    const n = songLength(snd), sec = n * 60 / Math.max(30, snd.tempo || 480);
+    return `song${snd.loop !== false ? " ⟳" : ""} · ${fmtTime(sec)}`;
+  }
+  return `${snd.kind === "pcm" ? "audio" : snd.kind || "sfx"}${snd.loop ? " ⟳" : ""} · ${(bytes / 1024).toFixed(1)}K`;
+}
+const fmtTime = sec => `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, "0")}`;
+const INSTRUMENT_KINDS = ["sfx", "pcm", "instrument"];
+
+async function addCdAudio(file) {
+  if (!S.name) return toast("Save the project first");
+  toast(`Converting ${file.name}…`, 4000);
+  const { wav, seconds } = await encodeCdAudio(file);
+  const base = file.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "track";
+  const { sounds } = resolveSounds(S.project), used = new Set(sounds.map(x => x.file));
+  let fn = `${base}.wav`;
+  for (let k = 2; used.has(fn); k++) fn = `${base}_${k}.wav`;
+  const r = await fetch(cdAudioUrl(fn), { method: "POST", headers: { "Content-Type": "audio/wav" }, body: wav });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+  addSound({ name: file.name.replace(/\.[^.]+$/, "").slice(0, 24) || "CD track", kind: "cdda", file: fn, seconds: Math.round(seconds * 10) / 10, loop: true, volume: 127 });
+  toast(`Added CD track ${fmtTime(seconds)} (${(wav.length / 1048576).toFixed(1)} MB on the disc)`);
+}
+
+async function importMidi(file, into) {
+  const midi = parseMidi(await file.arrayBuffer());
+  const r = midiToSong(midi);
+  if (!r.tracks.length) return alert("No notes found in that MIDI file (drums on channel 10 are skipped).");
+  const { sounds } = resolveSounds(S.project);
+  mutate(() => {
+    const list = ownSounds();
+    // instruments: reuse the project's, or make a lead and a bass
+    const need = name => { if (!list.some(x => x.name === name)) list.push(name === "Bass"
+      ? { name, kind: "instrument", wave: "triangle", dur: 0.8, attack: 0.005, volume: 110 }
+      : { name, kind: "instrument", wave: "square", dur: 0.5, attack: 0.005, volume: 80 }); return name; };
+    const tracks = r.tracks.map((t, k) => ({ instrument: into?.tracks?.[k]?.instrument || need(t.avg < 55 ? "Bass" : "Lead"),
+      notes: t.notes, volume: 100, label: t.name }));
+    if (into) Object.assign(into, { tempo: r.tempo, tracks });
+    else {
+      list.push({ name: uniqueSoundName(file.name.replace(/\.[^.]+$/, "").slice(0, 24) || "song"), kind: "song", tempo: r.tempo, loop: true, volume: 100, tracks });
+      S.sel = { kind: "sound", idx: list.length - 1 };
+    }
+  });
+  switchTab("audio");
+  toast(`MIDI: ${r.tracks.length} track${r.tracks.length > 1 ? "s" : ""} at ${Math.round(r.bpm)} BPM${r.skipped ? `, ${r.skipped} more left out (4 max)` : ""}`, 4000);
+}
+
+function songEditor(ins, snd, idx) {
+  const { sounds } = resolveSounds(S.project);
+  const insts = sounds.filter(x => INSTRUMENT_KINDS.includes(x.kind || "sfx")).map(x => [x.name, x.name]);
+  const tracks = snd.tracks || [];
+  const n = songLength(snd), sec = n * 60 / Math.max(30, snd.tempo || 480);
+  ins.append(
+    field("Tempo", numIn(snd.tempo ?? 480, v => mutate(() => ownSounds()[idx].tempo = Math.max(30, Math.min(3600, Math.round(v)))), 10)),
+    el("div", { class: "help" }, `Steps a minute: 480 = sixteenth notes at 120 BPM. ${n} steps, ${fmtTime(sec)}.`));
+  for (let t = 0; t < 4; t++) {
+    const tr = tracks[t];
+    const box = el("div", { class: "keycard" });
+    box.append(el("div", { class: "keyhead" }, el("b", {}, `Track ${t + 1}`), tr?.label ? el("small", {}, ` ${tr.label}`) : "",
+      tr ? el("button", { class: "x", title: "Clear this track", onclick: () => mutate(() => { const l = ownSounds()[idx].tracks; l[t] = { instrument: l[t].instrument, notes: "", volume: 100 }; }) }, "✕") : ""));
+    if (!tr) {
+      box.append(el("button", { onclick: () => mutate(() => { const x = ownSounds()[idx]; x.tracks = x.tracks || []; while (x.tracks.length <= t) x.tracks.push({ instrument: insts[0]?.[0] || "", notes: "", volume: 100 }); }) }, "+ Use this track"));
+      ins.append(box);
+      break;
+    }
+    const edit = fn => v => mutate(() => fn(ownSounds()[idx].tracks[t], v));
+    const notes = songNotes(tr.notes);
+    box.append(
+      field("Instrument", selectIn([["", "(none)"], ...insts], tr.instrument || "", edit((x, v) => x.instrument = v))),
+      field("Volume", numIn(tr.volume ?? 100, edit((x, v) => x.volume = Math.max(0, Math.min(127, v))))),
+      el("textarea", { rows: 3, class: "notes", spellcheck: false, onchange: ev => mutate(() => ownSounds()[idx].tracks[t].notes = ev.target.value.trim()) }, tr.notes || ""),
+      el("small", { class: "muted" }, `${notes.length} notes · ${notes.reduce((a, x) => a + x[1], 0)} steps`));
+    ins.append(box);
+  }
+  ins.append(el("div", { class: "help" }, "Notes like C4 D#5 Bb3, “-” for a rest, “:4” to hold for 4 steps (E5:4). Each track plays one note at a time on its own SPU voice. The instrument is any effect, imported sound or instrument; set its Root note if it isn't C4 (synth instruments are)."),
+    el("div", { class: "row" }, el("label", { class: "filebtn" }, "Replace from MIDI…", el("input", { type: "file", accept: ".mid,.midi,audio/midi", hidden: true, onchange: async ev => {
+      const f = ev.target.files[0]; ev.target.value = "";
+      if (f) try { await importMidi(f, ownSounds()[idx]); } catch (e) { alert("MIDI import failed: " + e.message); }
+    } }))));
+}
+
 function soundInspector(ins, idx) {
   const p = S.project, { sounds } = resolveSounds(p), snd = sounds[idx];
   // edits go to the project's own copy
@@ -1342,12 +1436,34 @@ function soundInspector(ins, idx) {
       if (sounds.some((x, k) => k !== idx && x.name === nn)) { toast("Another sound already has that name"); refreshUI(); return; }
       mutate(() => { const old = snd.name; ownSounds()[idx].name = nn; renameSoundRefs(old, nn); });
     } })),
-    field("Type", selectIn([["sfx", "Effect (synth)"], ["melody", "Melody (synth)"], ...(snd.kind === "pcm" ? [["pcm", "Imported audio"]] : [])], snd.kind || "sfx", own((x, v) => {
+    ["pcm", "song", "cdda"].includes(snd.kind)
+      ? field("Type", el("span", {}, { pcm: "Imported audio", song: "Song (sequenced)", cdda: "CD audio track" }[snd.kind]))
+      : field("Type", selectIn([["sfx", "Effect (synth)"], ["melody", "Melody (synth)"], ["instrument", "Instrument (synth)"]], snd.kind || "sfx", own((x, v) => {
       x.kind = v;
       if (v === "melody" && !x.notes) Object.assign(x, { tempo: 240, notes: "C5 E5 G5 C6" });
       if (v === "sfx" && !x.freq) Object.assign(x, { freq: 440, freqEnd: 440, dur: 0.2 });
+      if (v === "instrument" && !x.dur) x.dur = 0.6;
     }))));
-  if (snd.kind !== "pcm") ins.append(field("Wave", selectIn(WAVES.map(w => [w, w]), snd.wave || "square", own((x, v) => x.wave = v))));
+  if (snd.kind === "song") songEditor(ins, snd, idx);
+  if (snd.kind === "cdda") ins.append(
+    el("div", { class: "help" }, `${snd.file} · ${fmtTime(snd.seconds || 0)} · 44.1 kHz stereo. Written to the disc as audio track ${2 + sounds.filter(x => x.kind === "cdda").indexOf(snd)} and played by the CD drive: no RAM, full quality. In "Load data from CD" games it stops while a stage loads, then starts again. "Download" project files don't include it: copy the project folder's cdaudio/ along.`),
+    el("div", { class: "row" }, el("label", { class: "filebtn" }, "Replace file…", el("input", { type: "file", accept: "audio/*,.wav,.ogg,.mp3,.flac", hidden: true, onchange: async ev => {
+      const f = ev.target.files[0]; ev.target.value = "";
+      if (!f) return;
+      try {
+        const { wav, seconds } = await encodeCdAudio(f);
+        const r = await fetch(cdAudioUrl(snd.file), { method: "POST", headers: { "Content-Type": "audio/wav" }, body: wav });
+        if (!r.ok) throw new Error(r.statusText);
+        mutate(() => ownSounds()[idx].seconds = Math.round(seconds * 10) / 10);
+        toast("CD track replaced");
+      } catch (e) { alert("Couldn't replace the track: " + e.message); }
+    } }))));
+  if (!["pcm", "song", "cdda"].includes(snd.kind)) ins.append(field("Wave", selectIn(WAVES.map(w => [w, w]), snd.wave || "square", own((x, v) => x.wave = v))));
+  if (snd.kind === "instrument") ins.append(sf("Length (s)", "dur", 0.6, 0.05), sf("Attack (s)", "attack", 0.005, 0.005),
+    el("div", { class: "help" }, "A note for songs, sampled at C4 and pitched by the SPU. Long notes fade out at the end of the sample."));
+  if (["sfx", "pcm", undefined].includes(snd.kind)) ins.append(field("Root note", el("input", { type: "text", value: snd.root || "", placeholder: midiName(soundRoot(snd)),
+    title: "The note this sound plays at its own pitch, when a song uses it as an instrument",
+    onchange: ev => mutate(() => { const v = ev.target.value.trim(); const x = ownSounds()[idx]; if (v) x.root = v; else delete x.root; }) })));
   if ((snd.kind || "sfx") === "sfx") ins.append(
     sf("Start pitch Hz", "freq", 440, 10), sf("End pitch Hz", "freqEnd", snd.freq ?? 440, 10),
     sf("Length (s)", "dur", 0.2, 0.02), sf("Attack (s)", "attack", 0.005, 0.005),
@@ -1368,8 +1484,8 @@ function soundInspector(ins, idx) {
     }))));
   ins.append(
     field("Volume", numIn(snd.volume ?? 100, own((x, v) => x.volume = Math.max(0, Math.min(127, v))))),
-    field("Loop", checkIn(snd.loop, own((x, v) => x.loop = v))),
-    el("div", { class: "help" }, `${(soundBytes(snd) / 1024).toFixed(1)} KB of SPU RAM. ${usedBy.length ? "Used as: " + usedBy.join(", ") + "." : "Not used by the game events or music."} Loop for music.`),
+    field("Loop", checkIn(["song", "cdda"].includes(snd.kind) ? snd.loop !== false : snd.loop, own((x, v) => x.loop = v))),
+    el("div", { class: "help" }, `${["song", "cdda"].includes(snd.kind) ? "No SPU RAM of its own." : (soundBytes(snd) / 1024).toFixed(1) + " KB of SPU RAM."} ${usedBy.length ? "Used as: " + usedBy.join(", ") + "." : "Not used by the game events or music."} Loop for music.`),
     el("div", { class: "row" },
       el("button", { onclick: () => previewSound(snd) }, "▶ Preview"),
       el("button", { onclick: stopPreview }, "■ Stop"),
@@ -1932,6 +2048,7 @@ async function saveAs() {
   const old = S.name;
   S.name = name; S.project.name = name;
   await saveProject();
+  await api("/api/project/" + encodeURIComponent(name) + "/copyaudio", { from: old });
   localStorage.removeItem("psxforge.autosave." + old);
   await refreshProjectList();
 }
@@ -2510,6 +2627,27 @@ function wire() {
   $("#btnAddSfx").onclick = () => addSound({ name: "sfx", kind: "sfx", wave: "square", freq: 440, freqEnd: 880, dur: 0.2, attack: 0.005, volume: 90 });
   $("#btnAddMelody").onclick = () => addSound({ name: "music", kind: "melody", wave: "triangle", tempo: 300,
     notes: "C4 E4 G4 E4 F4 A4 C5 A4 G4 B4 D5 B4 C5:2 - -", volume: 70, loop: true });
+  $("#btnAddInstrument").onclick = () => addSound({ name: "Lead", kind: "instrument", wave: "square", dur: 0.5, attack: 0.005, volume: 80 });
+  $("#btnAddSong").onclick = () => mutate(() => {
+    const list = ownSounds();
+    if (!list.some(x => x.kind === "instrument")) list.push(
+      { name: uniqueSoundName("Lead"), kind: "instrument", wave: "square", dur: 0.5, attack: 0.005, volume: 80 },
+      { name: uniqueSoundName("Bass"), kind: "instrument", wave: "triangle", dur: 0.8, attack: 0.005, volume: 110 });
+    const all = list.filter(x => x.kind === "instrument");
+    list.push({ name: uniqueSoundName("song"), kind: "song", tempo: 480, loop: true, volume: 100, tracks: [
+      { instrument: all[0].name, notes: "C5:2 E5:2 G5:2 E5:2 F5:2 A5:2 C6:4 B5:2 G5:2 D5:4 C5:8", volume: 100 },
+      { instrument: (all[1] || all[0]).name, notes: "C3:8 F3:8 G3:8 C3:8", volume: 110 }] });
+    S.sel = { kind: "sound", idx: list.length - 1 };
+    switchTab("audio");
+  });
+  $("#midiFile").onchange = async ev => {
+    const f = ev.target.files[0]; ev.target.value = "";
+    if (f) try { await importMidi(f); } catch (e) { alert("MIDI import failed: " + e.message); }
+  };
+  $("#cdFile").onchange = async ev => {
+    const f = ev.target.files[0]; ev.target.value = "";
+    if (f) try { await addCdAudio(f); } catch (e) { alert("CD audio import failed: " + e.message); }
+  };
   $("#audioFile").onchange = async ev => {
     const f = ev.target.files[0]; ev.target.value = "";
     if (!f) return;

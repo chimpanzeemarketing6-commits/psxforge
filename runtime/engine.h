@@ -44,12 +44,37 @@ typedef struct {
 
 /* ---- Sounds (SPU ADPCM) ------------------------------------------------ */
 
+/* A sequenced song: up to SONG_TRACKS note lists, each played on its own
+ * SPU voice with an instrument (another sound, sampled at its root note).
+ * A note is a MIDI number (0 = rest) held for a number of steps; tempo is
+ * steps per minute. */
+#define SONG_TRACKS 4
+typedef struct {
+	uint8_t note, steps;
+} PFNote;
+
+typedef struct {
+	const PFNote *notes[SONG_TRACKS];
+	uint16_t      count[SONG_TRACKS];
+	int16_t       inst[SONG_TRACKS];   /* sound index, -1 = track unused   */
+	uint8_t       vol[SONG_TRACKS];    /* 0..127                           */
+	uint8_t       root[SONG_TRACKS];   /* MIDI note the instrument plays at its own rate */
+	uint16_t      tempo;               /* steps per minute                 */
+	uint16_t      length;              /* steps; the longest track         */
+} PFSong;
+
+enum { SND_SAMPLE, SND_SONG, SND_CDDA };
+
 typedef struct {
 	const uint32_t *data;       /* SPU ADPCM blocks, padded to 64 bytes     */
 	uint32_t        size;       /* bytes                                    */
 	uint16_t        rate;       /* sample rate in Hz                        */
 	uint8_t         volume;     /* 0..127                                   */
 	uint8_t         loop;       /* 1 = looping (music / ambience)           */
+	uint8_t         kind;       /* SND_*                                    */
+	uint8_t         track;      /* SND_CDDA: CD track number (2..99)        */
+	uint16_t        pad;
+	const PFSong   *song;       /* SND_SONG                                 */
 } PFSound;
 
 /* Engine events that play a sound (pf_game.sfx[] maps them to sounds) */

@@ -85,6 +85,9 @@ JOBS = {}
 JOBS_LOCK = threading.Lock()
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_\- ]{1,48}$")
+AUDIO_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}\.(wav|flac|mp3)$")
+AUDIO_TYPES = {"wav": "audio/wav", "flac": "audio/flac", "mp3": "audio/mpeg"}
+MAX_AUDIO = 400 * 1024 * 1024
 
 
 def extra_path():
@@ -118,6 +121,14 @@ def detect_target():
     return "mipsel-none-elf"
 
 
+def audio_path(project, fn):
+    """projects/<project>/cdaudio/<fn>, for a checked file name."""
+    fn = unquote(fn)
+    if not AUDIO_RE.match(fn):
+        raise ValueError("invalid audio file name")
+    return os.path.join(PROJECTS, safe_name(project), exporter.CD_AUDIO_DIR, fn)
+
+
 def safe_name(name):
     name = unquote(name)
     if not NAME_RE.match(name):
@@ -134,7 +145,7 @@ def run_build(name, project, do_build):
 
     try:
         out = os.path.join(BUILDS, name)
-        exe, warnings = exporter.export_project(project, out)
+        exe, warnings = exporter.export_project(project, out, os.path.join(PROJECTS, name))
         for w in warnings:
             log("warning: " + w)
         log(f"Exported C project to builds/{name}/")
@@ -246,6 +257,13 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"error": "not found"}, 404)
                 with open(fn) as f:
                     return self.send_json(json.load(f))
+            m = re.match(r"^/api/project/([^/]+)/cdaudio/([^/]+)$", p)
+            if m:
+                fn = audio_path(m.group(1), m.group(2))
+                if not os.path.isfile(fn):
+                    return self.send_json({"error": "not found"}, 404)
+                with open(fn, "rb") as f:
+                    return self.send_bytes(f.read(), AUDIO_TYPES[fn.rsplit(".", 1)[1]])
             m = re.match(r"^/api/build/([^/]+)/log$", p)
             if m:
                 name = safe_name(m.group(1))
@@ -269,6 +287,34 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         p = self.path.split("?")[0]
         try:
+            m = re.match(r"^/api/project/([^/]+)/cdaudio/([^/]+)$", p)
+            if m:
+                fn = audio_path(m.group(1), m.group(2))
+                n = int(self.headers.get("Content-Length", 0))
+                if not 0 < n <= MAX_AUDIO:
+                    raise ValueError("audio file too large" if n else "empty audio file")
+                os.makedirs(os.path.dirname(fn), exist_ok=True)
+                with open(fn + ".tmp", "wb") as f:
+                    left = n
+                    while left:
+                        chunk = self.rfile.read(min(left, 1 << 20))
+                        if not chunk:
+                            raise ValueError("upload cut short")
+                        f.write(chunk)
+                        left -= len(chunk)
+                os.replace(fn + ".tmp", fn)
+                return self.send_json({"ok": True})
+            m = re.match(r"^/api/project/([^/]+)/copyaudio$", p)
+            if m:
+                # "Save as": the new project gets the old one's CD audio files
+                src = os.path.join(PROJECTS, safe_name(str(self.read_json().get("from", ""))), exporter.CD_AUDIO_DIR)
+                dst = os.path.join(PROJECTS, safe_name(m.group(1)), exporter.CD_AUDIO_DIR)
+                if os.path.isdir(src) and os.path.abspath(src) != os.path.abspath(dst):
+                    os.makedirs(dst, exist_ok=True)
+                    for fn in os.listdir(src):
+                        if AUDIO_RE.match(fn):
+                            shutil.copy(os.path.join(src, fn), os.path.join(dst, fn))
+                return self.send_json({"ok": True})
             m = re.match(r"^/api/project/([^/]+)$", p)
             if m:
                 name = safe_name(m.group(1))

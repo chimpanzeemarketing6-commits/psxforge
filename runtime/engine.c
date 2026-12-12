@@ -42,8 +42,8 @@
 #define MAX_ENTS     256
 #define MAX_TEXTURES 10
 #define MAX_SOUNDS   64
-#define MUSIC_VOICE  23
-#define SFX_VOICES   22
+#define MUSIC_VOICE  20       /* music: voice 20, or 20..23 for a song */
+#define SFX_VOICES   20
 
 #define FP           8      /* player fixed point fraction bits */
 #define COYOTE       6      /* frames you can still jump after walking off */
@@ -218,6 +218,8 @@ static const PFMesh *mesh_tab;       /* pf_game.meshes, or pf_disc.meshes   */
 static int      disc_mode, disc_ok, disc_err, pack_loaded = -1;
 static uint32_t disc_lba0;           /* first sector of GAME.DAT             */
 
+static void cd_interrupted(void);
+
 /* Read whole sectors (blob-relative sector lba) into buf, with retries. */
 static int disc_read(uint32_t lba, uint32_t bytes, uint32_t *buf) {
 	if (!disc_ok) return 0;
@@ -250,6 +252,7 @@ static void disc_init(void) {
 /* Load the meshes one scene uses into the heap (disc mode only). */
 static void load_pack(int idx) {
 	if (!disc_mode || pack_loaded == idx) return;
+	cd_interrupted();             /* reading data stops CD audio */
 	for (int i = 0; i < pf_game.nmeshes; i++) { pf_disc.meshes[i].verts = 0; pf_disc.meshes[i].faces = 0; }
 	pack_loaded = -1;
 	const PFBlob *b = &pf_disc.scenes[idx];
@@ -268,11 +271,127 @@ static void load_pack(int idx) {
 	pack_loaded = idx;
 }
 
+/* ---- CD audio (SND_CDDA) ------------------------------------------------ */
+
+static CdlLOC   cd_toc[100];
+static int      cd_ntracks, cd_track, cd_loop;
+static volatile int cd_ended;
+
+static void cd_autopause(CdlIntrResult r, uint8_t *res) { (void)r; (void)res; cd_ended = 1; }
+
+static int bcd2int(uint8_t v) { return (v >> 4) * 10 + (v & 15); }
+
+/* Track start times. (PSn00bSDK's CdGetToc() polls CdSync(1) once and gives
+   up while the drive is still busy; CdControl() waits for each answer.) */
+static int cd_read_toc(void) {
+	uint8_t res[8];
+	if (!CdControl(CdlGetTN, 0, res)) return 0;
+	int first = bcd2int(res[1]), last = bcd2int(res[2]);
+	if (first < 1 || last > 99 || last < first) return 0;
+	for (int t = first; t <= last; t++) {
+		uint8_t tb = (uint8_t)(((t / 10) << 4) | (t % 10));
+		if (!CdControl(CdlGetTD, &tb, res)) return t - 1;
+		cd_toc[t - 1].minute = res[1];
+		cd_toc[t - 1].second = res[2];
+		cd_toc[t - 1].sector = 0;
+		cd_toc[t - 1].track  = tb;
+	}
+	return last;
+}
+
+static void cd_play(int track, int loop) {
+	if (track < 2 || track > cd_ntracks) return;
+	uint8_t mode = CdlModeDA | CdlModeAP;
+	CdControl(CdlSetmode, &mode, 0);
+	CdControl(CdlSetloc, &cd_toc[track - 1], 0);
+	CdControl(CdlPlay, 0, 0);
+	cd_track = track; cd_loop = loop; cd_ended = 0;
+}
+
+static void cd_stop(void) {
+	if (cd_track) CdControl(CdlPause, 0, 0);
+	cd_track = 0;
+}
+
+/* Called before a data read: the drive stops playing, so music has to be
+   started again afterwards (play_music() won't skip the same track). */
+static void cd_interrupted(void) {
+	if (!cd_track) return;
+	cd_track = 0;
+	music_playing = -2;
+}
+
+/* ---- Sequenced songs (SND_SONG) ---------------------------------------- */
+
+static const uint16_t semitone[12] = { 4096, 4340, 4598, 4871, 5161, 5468, 5793, 6137, 6502, 6889, 7298, 7732 };
+static const PFSong *song;
+static int      song_vol, song_loop, song_fpm = 3600;
+static uint32_t song_acc;
+static uint16_t song_pos, trk_idx[SONG_TRACKS], trk_left[SONG_TRACKS];
+
+static void song_note(int t) {
+	int ch = MUSIC_VOICE + t;
+	SpuSetKey(0, 1 << ch);
+	if (trk_idx[t] >= song->count[t]) { trk_left[t] = 0xffff; return; }
+	const PFNote *n = &song->notes[t][trk_idx[t]++];
+	trk_left[t] = n->steps ? n->steps : 1;
+	int inst = song->inst[t];
+	if (!n->note || inst < 0 || inst >= pf_game.nsounds || inst >= MAX_SOUNDS || !snd_addr[inst]) return;
+	const PFSound *s = &pf_game.sounds[inst];
+	int d = n->note - song->root[t];
+	int oct = d >= 0 ? d / 12 : -((11 - d) / 12);
+	uint32_t p = ((uint32_t)getSPUSampleRate(s->rate) * semitone[d - oct * 12]) >> 12;
+	p = oct >= 0 ? p << oct : p >> -oct;
+	int vol = (int)((0x3fffu * s->volume / 127) * song->vol[t] / 127 * song_vol / 127);
+	SPU_CH_FREQ(ch)  = p > 0x3fff ? 0x3fff : p;
+	SPU_CH_ADDR(ch)  = getSPUAddr(snd_addr[inst]);
+	SPU_CH_VOL_L(ch) = vol;
+	SPU_CH_VOL_R(ch) = vol;
+	SPU_CH_ADSR1(ch) = 0x00ff;
+	SPU_CH_ADSR2(ch) = 0x0006;   /* short release on key off */
+	SpuSetKey(1, 1 << ch);
+}
+
+static void song_step(void) {
+	if (song_pos >= song->length) {
+		if (!song_loop) { SpuSetKey(0, 0xf << MUSIC_VOICE); song = 0; return; }
+		song_pos = 0;
+		for (int t = 0; t < SONG_TRACKS; t++) trk_idx[t] = trk_left[t] = 0;
+	}
+	for (int t = 0; t < SONG_TRACKS; t++) {
+		if (song->inst[t] < 0) continue;
+		if (!trk_left[t]) song_note(t);
+		if (trk_left[t] != 0xffff) trk_left[t]--;
+	}
+	song_pos++;
+}
+
+static void music_update(void) {
+	if (cd_ended) {
+		cd_ended = 0;
+		if (cd_track && cd_loop) cd_play(cd_track, 1);
+		else cd_track = 0;
+	}
+	if (!song) return;
+	song_acc += song->tempo;
+	while (song && song_acc >= (uint32_t)song_fpm) { song_acc -= song_fpm; song_step(); }
+}
+
 static void audio_init(void) {
 	uint32_t addr = 0x1010;
+	song_fpm = GetVideoMode() == MODE_PAL ? 3000 : 3600;
+	for (int i = 0; i < pf_game.nsounds; i++)
+		if (pf_game.sounds[i].kind == SND_CDDA) {
+			if (!disc_mode) CdInit();
+			cd_ntracks = cd_read_toc();
+			CdControl(CdlDemute, 0, 0);
+			CdAutoPauseCallback(cd_autopause);
+			break;
+		}
 	for (int i = 0; i < pf_game.nsounds && i < MAX_SOUNDS; i++) {
 		const PFSound *s = &pf_game.sounds[i];
 		uint32_t size = (s->size + 63) & ~63;
+		if (s->kind != SND_SAMPLE || !size) { snd_addr[i] = 0; continue; }
 		if (addr + size > 0x7f000) { snd_addr[i] = 0; continue; } /* SPU RAM full */
 		SpuSetTransferMode(SPU_TRANSFER_BY_DMA);
 		if (disc_mode) {
@@ -321,8 +440,21 @@ static void sfx(int ev) { play_sound(pf_game.sfx[ev]); }
 static void play_music(int idx) {
 	if (idx == music_playing) return;
 	music_playing = idx;
-	SpuSetKey(0, 1 << MUSIC_VOICE);
-	if (idx < 0 || idx >= pf_game.nsounds || idx >= MAX_SOUNDS || !snd_addr[idx]) return;
+	SpuSetKey(0, 0xf << MUSIC_VOICE);
+	song = 0;
+	cd_stop();
+	if (idx < 0 || idx >= pf_game.nsounds || idx >= MAX_SOUNDS) return;
+	const PFSound *s = &pf_game.sounds[idx];
+	if (s->kind == SND_CDDA) { cd_play(s->track, s->loop); return; }
+	if (s->kind == SND_SONG) {
+		if (!s->song || !s->song->length) return;
+		song = s->song; song_vol = s->volume; song_loop = s->loop;
+		song_acc = 0; song_pos = 0;
+		for (int t = 0; t < SONG_TRACKS; t++) trk_idx[t] = trk_left[t] = 0;
+		song_step();
+		return;
+	}
+	if (!snd_addr[idx]) return;
 	voice_play(MUSIC_VOICE, idx);
 }
 
@@ -1714,6 +1846,7 @@ int main(void) {
 
 	for (;;) {
 		vm_ops_last = vm_ops; vm_ops = 0;
+		music_update();
 		input_poll();
 		frame++;
 		state_timer++;
