@@ -42,6 +42,18 @@ while (inputs.length < +nframes) {
   }
   inputs.push(cur);
 }
+// $PARITY_INPUTS: a fixed plan instead of random input after START, e.g.
+// "60*up 20*up+cross 90*right" (frames*buttons); idle once it runs out.
+if (process.env.PARITY_INPUTS) {
+  inputs.length = 13;
+  for (const tok of process.env.PARITY_INPUTS.trim().split(/\s+/)) {
+    const [n, keys] = tok.split("*");
+    const m = (keys || "").split("+").filter(Boolean).reduce((a, k) => a | BITS[k], 0);
+    for (let i = 0; i < +n; i++) inputs.push(m);
+  }
+  while (inputs.length < +nframes) inputs.push(0);
+  inputs.length = +nframes;
+}
 // controller 2: its own random stream, so controller 1's input stays as before
 let seed2 = (+seedArg * 7919 + 17) >>> 0;
 const rnd2 = n => { seed2 = (Math.imul(seed2, 1103515245) + 12345) >>> 0; return (seed2 >>> 16) % n; };

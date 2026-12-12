@@ -235,6 +235,7 @@ export const PRIMITIVES = {
   "Ground": () => makePlane("Ground", 2048, 2048, 16),
   "Platform": () => makeBox("Platform", 256, 32, 256, [190, 150, 110], { topColor: [120, 200, 90] }),
   "Ramp": () => makeRamp("Ramp", 256, 128, 256),
+  "Crate": () => makeBox("Crate", 96, 96, 96, [170, 115, 60], { base: true }),
   "Pillar": () => makeCylinder("Pillar", 48, 256, 8),
   "Cone": () => makeCylinder("Cone", 64, 128, 8, [240, 140, 40], true),
   "Sphere": () => makeSphere("Sphere", 48),

@@ -163,6 +163,8 @@ enum {
 #define FLAG_DISABLED 0x08  /* starts inactive (enable it with an event)      */
 #define FLAG_SHADOW   0x10  /* draws a blob shadow                            */
 #define FLAG_ANIM_STOP 0x20 /* its animation waits for play_anim() / an event */
+#define FLAG_PUSH     0x40  /* solid box the players can push; falls       */
+#define FLAG_SLOPE    0x80  /* solid ramp: top rises toward p[2] (1 +x, 2 -x, 3 +z, 4 -z) */
 
 typedef struct {
 	int16_t  mesh;              /* -1 = invisible trigger/collider          */

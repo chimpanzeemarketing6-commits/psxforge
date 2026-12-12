@@ -888,7 +888,7 @@ const ADD = {
   "Player": ["player", "Hero"], "Player 2": ["player2", "Hero 2"], "Ground": ["static", "Ground"], "Block": ["static", "Cube"], "Platform": ["static", "Platform"],
   "Moving platform": ["mover", "Platform"], "Gem": ["collect", "Gem"], "Enemy": ["patrol", "Sphere"],
   "Spikes": ["hazard", "Spikes"], "Goal": ["goal", "Goal Flag"], "Decoration": ["spinner", "Cone"],
-  "Ramp": ["static", "Ramp"], "Pillar": ["static", "Pillar"],
+  "Ramp": ["static", "Ramp"], "Pillar": ["static", "Pillar"], "Pushable box": ["static", "Crate"],
   "Coin": ["coin", "Coin"], "Checkpoint": ["checkpoint", "Checkpoint"], "Spring": ["spring", "Spring"],
   "Key": ["key", "Key"], "Door": ["door", "Door"], "Chaser": ["chaser", "Enemy"],
   "Falling block": ["falling", "Platform"], "Switch": ["trigger", "Switch"], "Trigger zone": ["trigger", null],
@@ -930,6 +930,8 @@ function addEntity(label) {
     if (["player", "player2", "chaser", "patrol"].includes(beh)) ent.shadow = true;
     if (beh === "chaser" || beh === "patrol") ent.stompable = beh === "chaser";
     if (label === "Switch") Object.assign(ent.params, { pressX: true, once: false });
+    if (label === "Ramp") ent.slope = true;
+    if (label === "Pushable box") { ent.pushable = true; ent.shadow = true; }
     if (beh === "trigger") ent.actions = [{ type: "message", text: label === "Switch" ? "CLICK!" : "HELLO!" }];
     scene().entities.push(ent);
     S.sel = { kind: "entity", idx: scene().entities.length - 1 }; S.multi.clear();
@@ -1207,6 +1209,12 @@ function renderInspector() {
       field("Blob shadow", checkIn(e.shadow, v => e.shadow = v)),
       field("Starts disabled", checkIn(e.startDisabled, v => e.startDisabled = v)),
     );
+    if (e.behavior === "static") {
+      const flag = (k, other) => v => { if (v) { e[k] = true; e.solid = true; delete e[other]; } else delete e[k]; };
+      ins.append(field("Pushable", checkIn(e.pushable, flag("pushable", "slope"))), field("Slope", checkIn(e.slope, flag("slope", "pushable"))));
+      if (e.pushable) ins.append(el("div", { class: "help" }, "Players push it by walking into it (at half speed). It stops at walls, falls off edges, rides moving platforms and goes back to its start when a player respawns."));
+      if (e.slope) ins.append(el("div", { class: "help" }, "Walkable ramp: the top of its collision box rises toward the side where the mesh is highest. Players walk up and down it instead of bumping into it."));
+    }
     if (e.startDisabled) ins.append(el("div", { class: "help" }, "Not there when the stage starts. A trigger's Enable/Toggle action brings it in."));
     if (e.behavior !== "player" && e.behavior !== "player2") {
       ins.append(field("Spawn pool", numIn(e.pool || 0, v => { v = Math.max(0, Math.min(64, Math.trunc(v) || 0)); if (v) e.pool = v; else delete e.pool; })));

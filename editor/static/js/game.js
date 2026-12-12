@@ -1,10 +1,11 @@
 // PSXForge - play-mode simulation. A direct port of runtime/engine.c game
 // logic (same fixed-point maths, same frame timing) so that testing in the
 // editor behaves like the real PlayStation build. Keep the two in sync.
-import { B, A, SFX, FLAG_SOLID, FLAG_HIDDEN, FLAG_STOMP, FLAG_DISABLED, FLAG_SHADOW, FLAG_ANIM_STOP, compileAnims, animSample, isin, icos, ONE } from "./compile.js";
+import { B, A, SFX, FLAG_SOLID, FLAG_HIDDEN, FLAG_STOMP, FLAG_DISABLED, FLAG_SHADOW, FLAG_ANIM_STOP, FLAG_PUSH, FLAG_SLOPE, compileAnims, animSample, isin, icos, ONE } from "./compile.js";
 import { scriptCall, updateTree, CB } from "./vm.js";
 
 // PS1 pad bits (psxpad.h), used by scripts' btn()/pressed()
+const SLOPE_STEP = 24, SLOPE_SNAP = 24;
 const PAD_BITS = { select: 1 << 0, start: 1 << 3, up: 1 << 4, right: 1 << 5, down: 1 << 6, left: 1 << 7,
   l2: 1 << 8, r2: 1 << 9, l1: 1 << 10, r1: 1 << 11, triangle: 1 << 12, circle: 1 << 13, cross: 1 << 14, square: 1 << 15 };
 
@@ -189,6 +190,7 @@ export class Game {
     this.pvx = this.pvy = this.pvz = 0;
     this.airTime = 0; this.jumpBuf = 0;
     if (this.p2Ent >= 0) { this.p2Place(this.spawn[0] + 48, this.spawn[1], this.spawn[2]); this.ents[this.p2Ent].active = true; }
+    this.ents.forEach((e, i) => { if (this.scene.ents[i].flags & FLAG_PUSH) { e.x = e.x0; e.y = e.y0; e.z = e.z0; e.vy = 0; } });
     if (this.scene.time_limit) this.timeLeft = this.scene.time_limit * 60;
     this.fade = 255;
   }
@@ -261,14 +263,82 @@ export class Game {
     }
   }
 
+  // engine.c slope_top(): the ramp's surface height under footprint f (its uphill edge)
+  slopeTop(i, b, f) {
+    let span, t;
+    switch (this.scene.ents[i].p[2]) {
+      case 1: span = b[3] - b[0]; t = f[3] - b[0]; break;
+      case 2: span = b[3] - b[0]; t = b[3] - f[0]; break;
+      case 3: span = b[5] - b[2]; t = f[5] - b[2]; break;
+      case 4: span = b[5] - b[2]; t = b[5] - f[2]; break;
+      default: return b[1];
+    }
+    if (span <= 0) return b[1];
+    t = Math.max(0, Math.min(span, t));
+    const frac = Math.floor((t << 12) / span);
+    return b[4] - (((b[4] - b[1]) * frac) >> 12);
+  }
+  solidBox(i, f) {
+    const b = this.entBox(i);
+    if (this.scene.ents[i].flags & FLAG_SLOPE) b[1] = this.slopeTop(i, b, f);
+    return b;
+  }
+  boxMove(i, axis, m) {
+    const e = this.ents[i], k = axis === 0 ? "x" : "z", start = e[k];
+    e[k] += m;
+    for (let j = 0; j < this.ents.length; j++) {
+      if (j === i || !this.isSolid(j)) continue;
+      const b = this.entBox(i), o = this.entBox(j);
+      if (!Game.overlap(b, o)) continue;
+      if (m > 0) e[k] -= b[axis + 3] - o[axis]; else e[k] += o[axis + 3] - b[axis];
+    }
+    const moved = e[k] - start;
+    if (axis === 0) e.dx += moved; else e.dz += moved;
+    return moved;
+  }
+  boxFall(i) {
+    const e = this.ents[i];
+    let b = this.entBox(i);
+    const oldBottom = b[4];
+    if (e.vy < 16) e.vy++;
+    e.y += e.vy;
+    b = this.entBox(i);
+    let best = -1, top = 0;
+    for (let j = 0; j < this.ents.length; j++) {
+      if (j === i || !this.isSolid(j)) continue;
+      const o = this.solidBox(j, b);
+      if (b[3] <= o[0] || b[0] >= o[3] || b[5] <= o[2] || b[2] >= o[5]) continue;
+      if (o[1] < oldBottom - 16) continue;
+      if (best < 0 || o[1] < top) { top = o[1]; best = j; }
+    }
+    if (best >= 0 && b[4] >= top) {
+      e.y -= b[4] - top; e.vy = 0;
+      e.x += this.ents[best].dx; e.z += this.ents[best].dz;
+    }
+    if (e.y > this.scene.kill_y + 400) { e.x = e.x0; e.y = e.y0; e.z = e.z0; e.vy = 0; }
+  }
+
   moveAxis(axis, delta) {
     const d = this.scene.ents[this.player];
     const key = ["px", "py", "pz"][axis];
     this[key] += delta;
     for (let i = 0; i < this.ents.length; i++) {
       if (!this.isSolid(i)) continue;
-      const pb = this.playerBox(), eb = this.entBox(i);
+      const fl = this.scene.ents[i].flags;
+      const pb = this.playerBox();
+      let eb = this.solidBox(i, pb);
       if (!Game.overlap(pb, eb)) continue;
+      if (axis !== 1 && (fl & FLAG_SLOPE) && pb[4] - eb[1] <= SLOPE_STEP) {
+        this.py = (eb[1] - d.by - d.hy) << FP;
+        continue;
+      }
+      if (axis !== 1 && (fl & FLAG_PUSH) && this.airTime === 0 && delta) {
+        const pen = delta > 0 ? pb[axis + 3] - eb[axis] : eb[axis + 3] - pb[axis];
+        const m = (pen + 1) >> 1;
+        this.boxMove(i, axis, delta > 0 ? m : -m);
+        eb = this.entBox(i);
+        if (!Game.overlap(pb, eb)) continue;
+      }
       const off = [d.bx, d.by, d.bz][axis], h = [d.hx, d.hy, d.hz][axis];
       const lo = eb[axis], hi = eb[axis + 3];
       if (delta > 0) {
@@ -285,8 +355,23 @@ export class Game {
     const pb = this.playerBox();
     pb[1] += 1; pb[4] += 1;
     for (let i = 0; i < this.ents.length; i++) {
-      if (this.isSolid(i) && Game.overlap(pb, this.entBox(i))) { this.grounded = true; this.groundEnt = i; return; }
+      if (this.isSolid(i) && Game.overlap(pb, this.solidBox(i, pb))) { this.grounded = true; this.groundEnt = i; return; }
     }
+  }
+
+  slopeSnap() {
+    const pb = this.playerBox();
+    let best = SLOPE_SNAP + 1, bi = -1;
+    for (let i = 0; i < this.ents.length; i++) {
+      if (!(this.scene.ents[i].flags & FLAG_SLOPE) || !this.isSolid(i)) continue;
+      const eb = this.solidBox(i, pb);
+      if (pb[3] <= eb[0] || pb[0] >= eb[3] || pb[5] <= eb[2] || pb[2] >= eb[5]) continue;
+      const gap = eb[1] - pb[4];
+      if (gap >= 0 && gap < best) { best = gap; bi = i; }
+    }
+    if (bi < 0) return;
+    this.py += best << FP;
+    this.grounded = true; this.groundEnt = bi; this.pvy = 0;
   }
 
   // Highest solid surface below a point (used for blob shadows)
@@ -294,7 +379,7 @@ export class Game {
     let top = null;
     for (let i = 0; i < this.ents.length; i++) {
       if (i === skip || !this.isSolid(i)) continue;
-      const eb = this.entBox(i);
+      const eb = this.solidBox(i, [x - r, y, z - r, x + r, y, z + r]);
       if (x + r <= eb[0] || x - r >= eb[3] || z + r <= eb[2] || z - r >= eb[5]) continue;
       if (eb[1] < y - 2) continue;
       if (top === null || eb[1] < top) top = eb[1];
@@ -427,6 +512,9 @@ export class Game {
             if (e.y > sc.kill_y + 400) { e.active = false; e.t = 0; }
           }
           break;
+        default:
+          if (d.flags & FLAG_PUSH) this.boxFall(i);
+          break;
       }
       if (e.acur && i !== this.player && !this.isOther(i) && this.entAnim(i)) this.animApply(i);
       else { e.ax = e.ay = e.az = 0; e.arx = e.ary = e.arz = 0; e.scale = d.scale; }
@@ -479,6 +567,7 @@ export class Game {
     this.moveAxis(2, this.pvz);
     this.moveAxis(1, this.pvy);
     if (!this.grounded && this.pvy >= 0) this.groundProbe();
+    if (!this.grounded && this.pvy >= 0 && this.airTime === 0) this.slopeSnap();
     if (sc.cam_mode === 2) {
       const fs = isin(this.camYaw), fc = icos(this.camYaw);
       const ox = (this.px >> FP) - this.spawn[0], oz = (this.pz >> FP) - this.spawn[2];

@@ -806,6 +806,76 @@ static int is_solid(int i) {
 	}
 }
 
+/* Slope surface height under footprint f: the top of a ramp rises from the
+ * box's bottom on one side to its top on the other, toward p[2]; a box
+ * resting on it touches at its uphill edge. */
+#define SLOPE_STEP 24       /* how far a slope lifts the player in one move */
+#define SLOPE_SNAP 24       /* walking down a slope keeps the player on it  */
+static int32_t slope_top(int i, const Box *b, const Box *f) {
+	int32_t span, t;
+	switch (scene->ents[i].p[2]) {
+	case 1: span = b->x1 - b->x0; t = f->x1 - b->x0; break;
+	case 2: span = b->x1 - b->x0; t = b->x1 - f->x0; break;
+	case 3: span = b->z1 - b->z0; t = f->z1 - b->z0; break;
+	case 4: span = b->z1 - b->z0; t = b->z1 - f->z0; break;
+	default: return b->y0;
+	}
+	if (span <= 0) return b->y0;
+	if (t < 0) t = 0;
+	if (t > span) t = span;
+	int32_t frac = (t << 12) / span;                  /* 0..4096, no 64-bit maths */
+	return b->y1 - (((b->y1 - b->y0) * frac) >> 12);
+}
+
+/* An entity's collision box; a slope's top is taken under footprint f. */
+static void solid_box(int i, Box *b, const Box *f) {
+	ent_box(i, b);
+	if (scene->ents[i].flags & FLAG_SLOPE) b->y0 = slope_top(i, b, f);
+}
+
+/* Slide pushable box i along x (axis 0) or z (axis 2), stopping at solids. */
+static int32_t box_move(int i, int axis, int32_t m) {
+	EntState *e = &ents[i];
+	int32_t *c = axis == 0 ? &e->x : &e->z, start = *c;
+	Box b, o;
+	*c += m;
+	for (int j = 0; j < scene->nents; j++) {
+		if (j == i || !is_solid(j)) continue;
+		ent_box(i, &b); ent_box(j, &o);
+		if (!overlap(&b, &o)) continue;
+		if (m > 0) *c -= axis == 0 ? b.x1 - o.x0 : b.z1 - o.z0;
+		else       *c += axis == 0 ? o.x1 - b.x0 : o.z1 - b.z0;
+	}
+	int32_t moved = *c - start;
+	if (axis == 0) e->dx += moved; else e->dz += moved;   /* riders move with it */
+	return moved;
+}
+
+/* Gravity for a pushable box: fall until something solid is under it. */
+static void box_fall(int i) {
+	EntState *e = &ents[i];
+	Box b, o;
+	ent_box(i, &b);
+	int32_t old_bottom = b.y1;
+	if (e->vy < 16) e->vy++;
+	e->y += e->vy;
+	ent_box(i, &b);
+	int best = -1;
+	int32_t top = 0;
+	for (int j = 0; j < scene->nents; j++) {
+		if (j == i || !is_solid(j)) continue;
+		solid_box(j, &o, &b);
+		if (b.x1 <= o.x0 || b.x0 >= o.x1 || b.z1 <= o.z0 || b.z0 >= o.z1) continue;
+		if (o.y0 < old_bottom - 16) continue;           /* beside it, not under it */
+		if (best < 0 || o.y0 < top) { top = o.y0; best = j; }
+	}
+	if (best >= 0 && b.y1 >= top) {
+		e->y -= b.y1 - top; e->vy = 0;
+		e->x += ents[best].dx; e->z += ents[best].dz;   /* ride moving platforms */
+	}
+	if (e->y > scene->kill_y + 400) { e->x = e->x0; e->y = e->y0; e->z = e->z0; e->vy = 0; }
+}
+
 /* Move the player along one axis and push out of solid boxes. */
 static void move_axis(int axis, int32_t delta) {
 	const PFEntityDef *d = &scene->ents[player];
@@ -814,9 +884,22 @@ static void move_axis(int axis, int32_t delta) {
 	Box pb, eb;
 	for (int i = 0; i < scene->nents; i++) {
 		if (!is_solid(i)) continue;
+		int fl = scene->ents[i].flags;
 		player_box(&pb);
-		ent_box(i, &eb);
+		solid_box(i, &eb, &pb);
 		if (!overlap(&pb, &eb)) continue;
+		if (axis != 1 && (fl & FLAG_SLOPE) && pb.y1 - eb.y0 <= SLOPE_STEP) {
+			py = (eb.y0 - d->by - d->hy) << FP;          /* walk up the slope */
+			continue;
+		}
+		if (axis != 1 && (fl & FLAG_PUSH) && air_time == 0 && delta) {
+			int32_t pen = axis == 0 ? (delta > 0 ? pb.x1 - eb.x0 : eb.x1 - pb.x0)
+			                        : (delta > 0 ? pb.z1 - eb.z0 : eb.z1 - pb.z0);
+			int32_t m = (pen + 1) >> 1;                    /* pushing is half speed */
+			box_move(i, axis, delta > 0 ? m : -m);
+			ent_box(i, &eb);
+			if (!overlap(&pb, &eb)) continue;
+		}
 		int32_t off = axis == 0 ? d->bx : axis == 1 ? d->by : d->bz;
 		int32_t h   = axis == 0 ? d->hx : axis == 1 ? d->hy : d->hz;
 		int32_t lo  = axis == 0 ? eb.x0 : axis == 1 ? eb.y0 : eb.z0;
@@ -838,18 +921,36 @@ static void ground_probe(void) {
 	pb.y0 += 1; pb.y1 += 1;
 	for (int i = 0; i < scene->nents; i++) {
 		if (!is_solid(i)) continue;
-		ent_box(i, &eb);
+		solid_box(i, &eb, &pb);
 		if (overlap(&pb, &eb)) { grounded = 1; ground_ent = i; return; }
 	}
+}
+
+/* Walking down a slope: stay on it instead of stepping off into the air. */
+static void slope_snap(void) {
+	Box pb, eb;
+	player_box(&pb);
+	int32_t best = SLOPE_SNAP + 1;
+	int bi = -1;
+	for (int i = 0; i < scene->nents; i++) {
+		if (!(scene->ents[i].flags & FLAG_SLOPE) || !is_solid(i)) continue;
+		solid_box(i, &eb, &pb);
+		if (pb.x1 <= eb.x0 || pb.x0 >= eb.x1 || pb.z1 <= eb.z0 || pb.z0 >= eb.z1) continue;
+		int32_t gap = eb.y0 - pb.y1;
+		if (gap >= 0 && gap < best) { best = gap; bi = i; }
+	}
+	if (bi < 0) return;
+	py += best << FP;
+	grounded = 1; ground_ent = bi; pvy = 0;
 }
 
 /* Highest solid surface below a point within a footprint; returns 1 if found */
 static int surface_below(int32_t x, int32_t y, int32_t z, int32_t r, int skip, int32_t *top) {
 	int found = 0;
-	Box eb;
+	Box eb, f = { x - r, y, z - r, x + r, y, z + r };
 	for (int i = 0; i < scene->nents; i++) {
 		if (i == skip || !is_solid(i)) continue;
-		ent_box(i, &eb);
+		solid_box(i, &eb, &f);
 		if (x + r <= eb.x0 || x - r >= eb.x1 || z + r <= eb.z0 || z - r >= eb.z1) continue;
 		if (eb.y0 < y - 2) continue;
 		if (!found || eb.y0 < *top) { *top = eb.y0; found = 1; }
@@ -1077,6 +1178,11 @@ static void respawn(void) {
 		p2_place(spawn_x + 48, spawn_y, spawn_z);
 		ents[p2_ent].active = 1;
 	}
+	for (int i = 0; i < scene->nents; i++)        /* pushable boxes go back home */
+		if (scene->ents[i].flags & FLAG_PUSH) {
+			EntState *e = &ents[i];
+			e->x = e->x0; e->y = e->y0; e->z = e->z0; e->vy = 0;
+		}
 	if (scene->time_limit) time_left = scene->time_limit * 60;
 	fade = 255;
 }
@@ -1699,6 +1805,7 @@ static void update_entities(void) {
 			break;
 		}
 		default:
+			if (d->flags & FLAG_PUSH) box_fall(i);
 			break;
 		}
 		if (e->acur && i != player && !IS_OTHER(i) && ent_anim(i)) anim_apply(i);
@@ -1795,6 +1902,7 @@ static void update_player(void) {
 	move_axis(2, pvz);
 	move_axis(1, pvy);
 	if (!grounded && pvy >= 0) ground_probe();
+	if (!grounded && pvy >= 0 && air_time == 0) slope_snap();
 	if (scene->cam_mode == CAM_SIDE) {            /* stay on the depth plane */
 		int32_t fs = isin(cam_yaw), fc = icos(cam_yaw);
 		int32_t ox = (px >> FP) - spawn_x, oz = (pz >> FP) - spawn_z;

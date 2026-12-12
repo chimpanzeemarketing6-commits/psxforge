@@ -112,6 +112,9 @@ export function validateProject(p) {
         else if (ents.filter(x => x.name === e.parent).length > 1) add("warn", `"${e.name}": several objects are named "${e.parent}"; the first one is its parent.`, where(i));
       }
       if (e.pool > 0 && ents.some(x => x.parent === e.name)) add("warn", `"${e.name}" has a spawn pool and children; only the first copy gets the children.`, where(i));
+      if ((e.pushable || e.slope) && (e.behavior || "static") !== "static") add("info", `"${e.name}": ${e.slope ? "Slope" : "Pushable"} only works on static objects; it is ignored.`, where(i));
+      else if ((e.pushable || e.slope) && !e.solid) add("warn", `"${e.name}": ${e.slope ? "a slope" : "a pushable box"} must be Solid to work.`, where(i));
+      if (e.pushable && e.parent) add("warn", `"${e.name}": a pushable box with a parent gets moved by both; give it no parent.`, where(i));
       if (e.pool > 0 && (e.behavior === "player" || e.behavior === "player2")) add("warn", "The player can't have a spawn pool.", where(i));
       if (e.parent && (e.behavior === "player" || e.behavior === "player2")) add("info", `The player ignores its parent "${e.parent}".`, where(i));
       if (e.startDisabled && !anyScript && !allActs.some(a => (a.type === "enable" || a.type === "toggle") && a.target === e.name))

@@ -528,6 +528,22 @@ def mesh_bounds(m, rot, scale):
     return lo, hi
 
 
+def slope_dir(m, rot, scale):
+    """Which way a ramp's top rises in engine space: 1 +x, 2 -x, 3 +z, 4 -z
+    (the highest vertices sit on the high side). Mirrors compile.js slopeDir()."""
+    if not m.get("verts"):
+        return 3
+    R = rot_matrix(*[math.radians(a) for a in rot])
+    pts = [to_engine([x * scale for x in apply(R, v)]) for v in m["verts"]]
+    lo, hi = mesh_bounds(m, rot, scale)
+    top = [p for p in pts if p[1] <= lo[1] + 0.5]
+    dx = sum(p[0] for p in top) / len(top) - (lo[0] + hi[0]) / 2
+    dz = sum(p[2] for p in top) / len(top) - (lo[2] + hi[2]) / 2
+    if abs(dx) >= abs(dz):
+        return 1 if dx >= 0 else 2
+    return 3 if dz >= 0 else 4
+
+
 # ---------------------------------------------------------------- entities --
 
 def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0, 0), anims=()):
@@ -604,6 +620,13 @@ def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0,
     elif beh == "part":
         names_a = [a.get("name") for a in anims]
         p = [names_a.index(prm[k]) + 1 if prm.get(k) in names_a else 0 for k in ("idle", "move", "air")] + [0]
+    slope = beh == "static" and e.get("solid") and e.get("slope")
+    push = beh == "static" and e.get("solid") and e.get("pushable") and not slope
+    if slope:
+        p[2] = slope_dir(meshes[mesh], rot, scale) if mesh >= 0 else 3
+        flags |= 0x80
+    if push:
+        flags |= 0x40
 
     what = f"entity '{e.get('name')}'"
     pos = [jround(x) for x in pos]

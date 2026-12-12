@@ -76,7 +76,7 @@ Each scene is a list of entities. Each entity has a mesh, a transform and a **be
 
 | Behaviour | Meaning |
 |---|---|
-| `static` | Scenery. Tick **Solid** to make it collidable. |
+| `static` | Scenery. Tick **Solid** to make it collidable, and **Pushable** or **Slope** for physics (see **Slopes and pushable boxes**). |
 | `player` | D-pad/analog stick moves relative to the camera. ✕ jumps. L1/R1 rotate the camera. Has speed and jump parameters. |
 | `player2` | A second player on controller 2 (see **Two players** below). Needs a `player` in the scene. |
 | `collect` | Pickup. Collect all of them to open the goal. |
@@ -197,6 +197,12 @@ By default everything is compiled into the program. Ticking **Load data from CD*
 
 - **Object library** (Assets tab): select objects and press **+ Add selection to library** (or **Add to library** in the Inspector). The objects, their children and everything they use are kept in the `library/` folder next to your projects, so any project can place them: click an item to put a copy at the view centre. It works like the clipboard, but lasts.
 - **New** offers a **Starter level** (ground, player and goal), a **Blank** stage, the **examples** that ship with PSXForge, and **your templates**. **Game settings → Save as template…** saves the current project, CD audio included, as a template in `templates/`.
+
+## Slopes and pushable boxes
+
+**Slopes:** tick **Slope** on a solid static object (the **Ramp** from the Add list has it already) and players walk up and down it instead of bumping into its side. The top of its collision box rises from the low side to the high side. The high side is the side where the mesh's highest vertices are, so any ramp-shaped model works at any 90° turn. Players are lifted up to 24 units per step and stay stuck to the slope on the way down. At the top they step onto a platform of the same height.
+
+**Pushable boxes:** tick **Pushable** on a solid static object, or add a **Pushable box**. A player standing on the ground who walks into it pushes it at half walking speed. It slides until it meets another solid object, falls off edges and stacks: a box on top of a pushed box goes along with it, and so does anything standing on it. It also rides moving platforms. A box that falls out of the level, and every pushable box when a player loses a life, goes back to where it started, so a puzzle can't get stuck. Pushes and slopes are worked out with whole numbers, the same way in Play mode and on the PS1.
 
 ## Prefabs
 

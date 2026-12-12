@@ -12,7 +12,7 @@ export const SFX_EVENTS = ["jump", "coin", "gem", "hurt", "stomp", "spring", "ke
   "checkpoint", "clear", "select", "message", "1up"];
 export const SFX = Object.fromEntries(SFX_EVENTS.map((b, i) => [b.toUpperCase(), i]));
 export const CAM_MODES = ["follow", "fixed", "side", "top"];
-export const FLAG_SOLID = 1, FLAG_HIDDEN = 2, FLAG_STOMP = 4, FLAG_DISABLED = 8, FLAG_SHADOW = 16, FLAG_ANIM_STOP = 32;
+export const FLAG_SOLID = 1, FLAG_HIDDEN = 2, FLAG_STOMP = 4, FLAG_DISABLED = 8, FLAG_SHADOW = 16, FLAG_ANIM_STOP = 32, FLAG_PUSH = 64, FLAG_SLOPE = 128;
 export const ANIM_MODES = ["loop", "once", "pingpong"];
 
 // export.py anim_keys(): keys sorted by frame, starting at 0, and the length.
@@ -142,6 +142,20 @@ export function meshBounds(m, rot, scale) {
   return [lo, hi];
 }
 
+// Which way a ramp's top rises (engine space): 1 +x, 2 -x, 3 +z, 4 -z. The
+// highest vertices sit on the high side, away from the box centre (export.py slope_dir).
+export function slopeDir(m, rot, scale) {
+  if (!m || !m.verts.length) return 3;
+  const R = rotMatrixRad(...rot.map(a => a * Math.PI / 180));
+  const pts = m.verts.map(v => toEngine(apply3(R, v).map(x => x * scale)));
+  const [lo, hi] = meshBounds(m, rot, scale);
+  const top = pts.filter(p => p[1] <= lo[1] + 0.5);
+  const dx = top.reduce((a, p) => a + p[0], 0) / top.length - (lo[0] + hi[0]) / 2;
+  const dz = top.reduce((a, p) => a + p[2], 0) / top.length - (lo[2] + hi[2]) / 2;
+  if (Math.abs(dx) >= Math.abs(dz)) return dx >= 0 ? 1 : 2;
+  return dz >= 0 ? 3 : 4;
+}
+
 export function compileEntity(e, meshes, actionRange = [0, 0], anims = []) {
   const beh = Math.max(0, BEHAVIORS.indexOf(e.behavior || "static"));
   let mesh = e.mesh ?? -1;
@@ -168,11 +182,15 @@ export function compileEntity(e, meshes, actionRange = [0, 0], anims = []) {
   else if (be === "falling") p = [prm.delay ?? 30, 0, 0, 0];
   else if (be === "coin") p = [prm.score ?? 10, 0, 0, 0];
   else if (be === "part") p = [...["idle", "move", "air"].map(k => prm[k] ? anims.findIndex(a => a.name === prm[k]) + 1 : 0), 0];
+  const isStatic = (be || "static") === "static";
+  const slope = isStatic && e.solid && e.slope, push = isStatic && e.solid && e.pushable && !slope;
+  if (slope) p[2] = mesh >= 0 ? slopeDir(meshes[mesh], rot, scale) : 3;
   const pos = toEngine(e.pos || [0, 0, 0]).map(Math.round);
   return {
     mesh, behavior: beh,
     flags: (e.solid ? FLAG_SOLID : 0) | (e.hidden ? FLAG_HIDDEN : 0) | (e.stompable ? FLAG_STOMP : 0) |
-      (e.startDisabled ? FLAG_DISABLED : 0) | (e.shadow ? FLAG_SHADOW : 0) | (e.anim && e.animStopped ? FLAG_ANIM_STOP : 0),
+      (e.startDisabled ? FLAG_DISABLED : 0) | (e.shadow ? FLAG_SHADOW : 0) | (e.anim && e.animStopped ? FLAG_ANIM_STOP : 0) |
+      (push ? FLAG_PUSH : 0) | (slope ? FLAG_SLOPE : 0),
     x: pos[0], y: pos[1], z: pos[2],
     rx: degToAng(rot[0]), ry: (ONE - degToAng(rot[1])) % ONE, rz: (ONE - degToAng(rot[2])) % ONE,
     scale: Math.round(scale * ONE),
