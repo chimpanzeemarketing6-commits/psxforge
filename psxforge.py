@@ -195,20 +195,56 @@ SELF_TEST_JS = """
 """
 
 
+def _eval_with_timeout(window, js, seconds):
+    """window.evaluate_js() can block for good on some platforms (seen on the
+    Windows CI runner); run it on a worker thread and give up after a while."""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = window.evaluate_js(js)
+        except Exception as e:  # page still loading
+            box["error"] = str(e)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        return {"error": f"evaluate_js did not answer in {seconds}s"}
+    if "error" in box:
+        return {"error": box["error"]}
+    try:
+        return json.loads(box.get("value") or "{}")
+    except (TypeError, ValueError) as e:
+        return {"error": f"bad answer: {e}"}
+
+
 def self_test(window, result):
     """--self-test: wait for the editor to load a project, then close."""
+    def say(*a):
+        print("self-test:", *a, flush=True)
+
+    def watchdog(seconds, why):
+        def fire():
+            time.sleep(seconds)
+            ok = bool(result.get("ok"))
+            print("SELF-TEST", "OK" if ok else "FAILED", f"({why} after {seconds}s)",
+                  json.dumps(result.get("info")), flush=True)
+            os._exit(0 if ok else 3)
+        threading.Thread(target=fire, daemon=True).start()
+
+    watchdog(180, "timed out")
+    say("waiting for the editor page")
     deadline = time.time() + 90
     while time.time() < deadline:
         time.sleep(1)
-        try:
-            info = json.loads(window.evaluate_js(SELF_TEST_JS) or "{}")
-        except Exception as e:  # page still loading
-            info = {"error": str(e)}
+        info = _eval_with_timeout(window, SELF_TEST_JS, 15)
         if info.get("projects") and info.get("entities", 0) > 0 and info.get("app"):
             result["ok"] = True
             result["info"] = info
             break
         result["info"] = info
+    say("page check", "passed" if result.get("ok") else "failed", json.dumps(result.get("info")))
     if result.get("ok"):
         # the exporter and the PS1 runtime sources must be in the package too
         try:
@@ -224,6 +260,8 @@ def self_test(window, result):
             result["ok"] = False
             result["info"]["export"] = repr(e)
     print("SELF-TEST", "OK" if result.get("ok") else "FAILED", json.dumps(result.get("info")), flush=True)
+    # Closing the window can hang too; the result is known by now, so don't wait for it forever.
+    watchdog(20, "window did not close")
     window.destroy()
 
 
