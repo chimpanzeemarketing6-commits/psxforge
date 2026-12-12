@@ -196,7 +196,10 @@ typedef struct {
 	int16_t          title_music;
 	const PFScript  *scripts;
 	uint16_t         nscripts;
+	uint16_t         flags;             /* GAME_* */
 } PFGame;
+
+#define GAME_PERF_METER 0x01   /* show CPU / script load in the corner */
 
 /* Provided by generated scene_data.c */
 extern const PFGame pf_game;

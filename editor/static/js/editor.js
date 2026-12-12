@@ -3,7 +3,7 @@ import { PS1Renderer, W, H, GEOM_SCREEN, NEAR_Z } from "./render.js";
 import { compileMesh, compileScene, sceneTree, MAX_DEPTH, compileTexture, toEngine, fromEngine, BEHAVIORS, B, A, FLAG_HIDDEN, ACTIONS, CAM_MODES, SFX_EVENTS, soundIndex } from "./compile.js";
 import { AudioPlayer, loadDefaultSounds, defaultSounds, resolveSounds, sfxIndices, soundBytes, importAudioFile, SPU_RAM, WAVES } from "./audio.js";
 import { PRIMITIVES, parseOBJ, demoProject, newEntity, newScene, defaultParams, proceduralTexture, makePlane, makeHero, makeFlag } from "./geometry.js";
-import { Game } from "./game.js";
+import { Game, scriptLoadPct } from "./game.js";
 import { prepareScript } from "./vm.js";
 import { loadReference, reference, compileScripts, CodeEditor, SCRIPT_TEMPLATE } from "./scripting.js";
 import { imageToTexture, textureToCanvas } from "./texture.js";
@@ -238,7 +238,7 @@ function mouseToInternal(ev) {
 
 function renderEditor() {
   ensureCompiled();
-  const sc = scene(), csc = compileScene(sc, S.project.meshes, resolveSounds(S.project).sounds, S.project.scenes.length);
+  const sc = scene(), csc = compileScene(sc, S.project.meshes, resolveSounds(S.project).sounds, S.project.scenes.length, [], false);
   renderer.accurate = $("#accurate").checked;
   renderer.lookAt(camEye(), S.cam.target);
   renderer.begin();
@@ -411,7 +411,7 @@ function rayPlaneY(ray, y) {
 }
 // Select mesh-less entities by clicking inside their projected box.
 function pickBoxes(sx, sy) {
-  const csc = compileScene(scene(), S.project.meshes);
+  const csc = compileScene(scene(), S.project.meshes, [], 1, [], false);
   let best = -1, bz = 1e9;
   csc.ents.forEach((d, i) => {
     if (d.mesh >= 0) return;
@@ -541,7 +541,17 @@ function loop(t) {
     S.acc += Math.min(100, t - S.lastT); S.lastT = t;
     let hud = null;
     while (S.acc >= 1000 / 60) { hud = S.game.step(readInput()); S.acc -= 1000 / 60; }
-    if (hud) { S.game.render(renderer, S.meshC, S.texC); drawHUD(hud); }
+    if (hud) {
+      S.game.render(renderer, S.meshC, S.texC); drawHUD(hud);
+      // script cost readout (averaged over half a second)
+      S.perfOps = (S.perfOps || 0) + S.game.vmOpsLast; S.perfN = (S.perfN || 0) + 1;
+      if (S.perfN >= 30) {
+        const avg = Math.round(S.perfOps / S.perfN), pct = scriptLoadPct(avg);
+        $("#stats").textContent = (S.project.scripts || []).length ? `Scripts: ${avg} ops/frame ≈ ${pct}% of the PS1's CPU time` : "";
+        $("#stats").style.color = pct > 50 ? "var(--red)" : pct > 25 ? "var(--accent2)" : "";
+        S.perfOps = 0; S.perfN = 0;
+      }
+    }
   } else if (S.needsRender && S.project) {
     S.needsRender = false;
     renderEditor();
@@ -751,6 +761,10 @@ function renderInspector() {
       field("Starts disabled", checkIn(e.startDisabled, v => e.startDisabled = v)),
     );
     if (e.startDisabled) ins.append(el("div", { class: "help" }, "Not there when the stage starts. A trigger's Enable/Toggle action brings it in."));
+    if (e.behavior !== "player") {
+      ins.append(field("Spawn pool", numIn(e.pool || 0, v => { v = Math.max(0, Math.min(64, Math.trunc(v) || 0)); if (v) e.pool = v; else delete e.pool; })));
+      if (e.pool) ins.append(el("div", { class: "help" }, `A template: the game gets ${e.pool} hidden cop${e.pool > 1 ? "ies" : "y"} of this object. A script brings one in with spawn("${e.name}", x, y, z), and destroy() puts it back.`));
+    }
     const pr = e.params || (e.params = {});
     const sounds = resolveSounds(p).sounds;
     if (e.behavior === "patrol" || e.behavior === "chaser") ins.append(field("Stompable", checkIn(e.stompable, v => e.stompable = v)));
@@ -826,6 +840,8 @@ function renderInspector() {
       field("Lives", numIn(p.lives ?? 3, v => p.lives = Math.max(1, Math.min(99, v)))),
       field("Title bg", colorIn(p.titleBg, v => p.titleBg = v)),
       field("Title music", selectIn(sOpts, p.titleMusic ?? "", v => p.titleMusic = v)),
+      field("Perf meter", checkIn(p.perfMeter, v => { if (v) p.perfMeter = true; else delete p.perfMeter; })),
+      el("div", { class: "help" }, "Shows CPU and GPU load and script cost in the corner of the built game, measured on the console. Turn it off before release."),
       sfxTable,
       el("div", { class: "help" }, "Scenes play in order. Reaching the goal of the last scene wins the game. ",
         "The built disc boots to a title screen; press START."),
@@ -1108,7 +1124,7 @@ function dropToFloor() {
   if (!sel.length) return;
   mutate(() => {
     for (const i of sel) {
-      const cs = compileScene(scene(), S.project.meshes), d = cs.ents[i];
+      const cs = compileScene(scene(), S.project.meshes, [], 1, [], false), d = cs.ents[i];
       const bottom = d.y + d.by + d.hy;
       let best = null;
       cs.ents.forEach((o, j) => {

@@ -15,6 +15,6 @@ sed -e 's|#define _ADDR8(addr).*|extern uint8_t hw_fake[]; \n#define _ADDR8(addr
     -e 's|#define _ADDR32(addr).*|#define _ADDR32(addr) ((volatile uint32_t *) (hw_fake + ((addr) \& 0xfffc)))|' \
     "$INC/hwregs_c.h" > "$TMP/hwregs_c.h"
 EXTRA=""
-case "$CC" in *mipsel*) EXTRA="-static -march=r3000 -mno-abicalls -fno-pic -mno-check-zero-division";; esac
+case "$CC" in *mipsel*) EXTRA="-static -march=r3000 -mfp32 -mno-abicalls -fno-pic -mno-check-zero-division -fno-stack-protector";; esac
 $CC -O2 -w -I"$TMP" -I"$SRC" -I"$HERE/../../runtime" $EXTRA -o "$OUT" "$HERE/host_main.c" "$SRC/scene_data.c"
 rm -rf "$TMP"

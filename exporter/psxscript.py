@@ -85,6 +85,7 @@ BUILTINS = {
     "look_at":      (22, 1, (), (), "look_at(obj): turn self to face obj"),
     "set_checkpoint": (23, 3, (), (), "set_checkpoint(x, y, z): respawn point"),
     "enable":       (24, 1, (), (), "enable(obj): bring back a removed/disabled object"),
+    "spawn":        (25, 4, (0,), (), 'spawn("Name", x, y, z) -> a free copy of a spawn-pool object placed at x, y, z (or null)'),
 }
 BUILTIN_DEFAULTS = {"message": {1: 180}}
 
@@ -814,7 +815,7 @@ class Compiler:
         if k == "num":
             self.push(e[3])
         elif k == "str":
-            raise ScriptError("text can only be used in print(), message(), find(), play_sound() and music()", e[1], e[2])
+            raise ScriptError("text can only be used in print(), message(), find(), spawn(), play_sound() and music()", e[1], e[2])
         elif k == "self":
             self.emit("SELF")
         elif k == "player":

@@ -45,6 +45,7 @@ void VectorNormalS(VECTOR *v0, SVECTOR *v1) { (void)v0; v1->vx = v1->vy = v1->vz
 void StartPAD(void) {}
 void ChangeClearPAD(int mode) { (void)mode; }
 void SpuInit(void) {}
+GPU_VideoMode GetVideoMode(void) { return MODE_NTSC; }
 size_t SpuWrite(const uint32_t *data, size_t size) { (void)data; return size; }
 uint32_t SpuSetTransferStartAddr(uint32_t addr) { return addr; }
 SPU_TransferMode SpuSetTransferMode(SPU_TransferMode mode) { return mode; }
@@ -80,8 +81,8 @@ void InitPAD(uint8_t *buff1, int len1, uint8_t *buff2, int len2) {
 int VSync(int mode) {
 	(void)mode;
 	if (state == ST_TITLE && frame == 0) return 0;   /* video_init's VSync */
-	printf("F %d %d %d %d %d %d %d %d %d %d %d %d %d", frame, state, (int)px, (int)py, (int)pz, (int)pvy,
-	       score, coins, state == ST_TITLE ? -1 : lives, keys, collected, time_left, msg_timer);
+	printf("F %d %d %d %d %d %d %d %d %d %d %d %d %d %d", frame, state, (int)px, (int)py, (int)pz, (int)pvy,
+	       score, coins, state == ST_TITLE ? -1 : lives, keys, collected, time_left, msg_timer, vm_ops);
 	if (scene)
 		for (int i = 0; i < scene->nents; i++)
 			printf(" %d,%d,%d,%d,%d%d", (int)ents[i].x, (int)ents[i].y, (int)ents[i].z, ents[i].ry & 4095, ents[i].active, ents[i].hidden);

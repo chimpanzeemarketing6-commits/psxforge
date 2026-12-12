@@ -8,6 +8,11 @@ import { scriptCall, updateTree, CB } from "./vm.js";
 const PAD_BITS = { select: 1 << 0, start: 1 << 3, up: 1 << 4, right: 1 << 5, down: 1 << 6, left: 1 << 7,
   l2: 1 << 8, r2: 1 << 9, l1: 1 << 10, r1: 1 << 11, triangle: 1 << 12, circle: 1 << 13, cross: 1 << 14, square: 1 << 15 };
 
+// Measured with tools/hostsim under qemu-mipsel (see README): MIPS instructions per
+// script op, and the share of a 60 Hz frame (33.8688 MHz / 60 cycles) they take.
+export const VM_CYCLES_PER_OP = 90;   // ~60 instructions (all-in, incl. builtins) x ~1.5 cycles each
+export const scriptLoadPct = ops => Math.round(ops * VM_CYCLES_PER_OP * 100 / (33868800 / 60));
+
 const FP = 8, COYOTE = 6, JUMP_BUFFER = 6, SCREEN_W = 320;
 export const ST = { TITLE: 0, PLAY: 1, DEAD: 2, CLEAR: 3, WIN: 4, GAMEOVER: 5, PAUSE: 6 };
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
@@ -37,6 +42,7 @@ export class Game {
     this.scripts = opts.scripts || [];
     this.log = opts.log || (() => {});
     this.printBuf = "";
+    this.vmOps = 0; this.vmOpsLast = 0;
     this.vars = new Int32Array(4096);
     this.rng = 12345;
     this.padNow = 0; this.padPrev = 0;
@@ -72,10 +78,7 @@ export class Game {
     this.ents = sc.ents.map((d, i) => {
       if (d.behavior === B.PLAYER && this.player < 0) this.player = i;
       if (d.behavior === B.COLLECT) this.toCollect++;
-      return { x: d.x, y: d.y, z: d.z, dx: 0, dy: 0, dz: 0, rx: d.rx, ry: d.ry, rz: d.rz, t: 0, vy: 0,
-        active: !(d.flags & FLAG_DISABLED), mode: 0, inside: false,
-        hidden: !!(d.flags & FLAG_HIDDEN), sinside: false, noscript: false,
-        x0: d.x, y0: d.y, z0: d.z, ox: d.x, oy: d.y, oz: d.z, pry: d.parent >= 0 ? sc.ents[d.parent].ry : 0 };
+      return this.entState(i);
     });
     if (this.player >= 0) {
       const d = sc.ents[this.player];
@@ -93,6 +96,34 @@ export class Game {
     if (sc.var_init) this.vars.set(sc.var_init.slice(0, 4096));
     this.rng = 12345 + idx;
     for (let i = 0; i < this.ents.length; i++) scriptCall(this, i, CB.READY, 0);
+  }
+
+  // engine.c ent_reset()
+  entState(i) {
+    const sc = this.scene, d = sc.ents[i];
+    return { x: d.x, y: d.y, z: d.z, dx: 0, dy: 0, dz: 0, rx: d.rx, ry: d.ry, rz: d.rz, t: 0, vy: 0,
+      active: !(d.flags & FLAG_DISABLED), mode: 0, inside: false,
+      hidden: !!(d.flags & FLAG_HIDDEN), sinside: false, noscript: false,
+      x0: d.x, y0: d.y, z0: d.z, ox: d.x, oy: d.y, oz: d.z, pry: d.parent >= 0 ? sc.ents[d.parent].ry : 0 };
+  }
+  // engine.c spawn_obj()
+  spawnObj(name, x, y, z) {
+    const sc = this.scene;
+    for (let i = 0; i < this.ents.length; i++) {
+      if (this.ents[i].active || i === this.player || sc.names[i] !== name) continue;
+      const d = sc.ents[i], e = this.entState(i);
+      e.active = true;
+      e.x = e.x0 = e.ox = x; e.y = e.y0 = e.oy = y; e.z = e.z0 = e.oz = z;
+      this.ents[i] = e;
+      const s = d.script >= 0 ? this.scripts[d.script] : null;
+      if (s && s.ok) {
+        const nv = s.vars.length;
+        if (d.vars + nv <= 4096) for (let k = 0; k < nv; k++) this.vars[d.vars + k] = sc.var_init[d.vars + k];
+      }
+      if ((this.spawnDepth || 0) < 4) { this.spawnDepth = (this.spawnDepth || 0) + 1; scriptCall(this, i, CB.READY, 0); this.spawnDepth--; }
+      return i;
+    }
+    return -1;
   }
 
   respawn() {
@@ -469,6 +500,11 @@ export class Game {
     }
     this.text(8, 28, line);
     if (sc.time_limit) this.text(SCREEN_W - 80, 12, `TIME ${String(idiv(this.timeLeft + 59, 60)).padStart(3)}`);
+    if (this.project.perfMeter) {
+      // CPU time isn't known here; show the estimated cost of the scripts
+      this.text(SCREEN_W - 112, 20, `SCRIPTS ~${String(scriptLoadPct(this.vmOpsLast)).padStart(3)}%`);
+      this.text(SCREEN_W - 112, 28, `SCRIPT ${String(this.vmOpsLast).padStart(5)} OPS`);
+    }
     if (this.msgTimer > 0 && this.msgText) {
       this.hud.box = [172, 228];
       this.text(16, 180, this.msgText);
@@ -477,6 +513,7 @@ export class Game {
 
   // One 60Hz frame.
   step(inp) {
+    this.vmOpsLast = this.vmOps; this.vmOps = 0;
     this.frame++; this.timer++;
     this.hud = { texts: [], box: null, fade: 0 };
     const pressed = k => inp[k] && !this.prev[k];

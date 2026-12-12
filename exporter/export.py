@@ -640,10 +640,32 @@ def script_var_values(r, e):
     return vals
 
 
+MAX_POOL = 64
+
+
+def expand_pools(elist):
+    """An entity with "pool": N becomes N copies with the same name that start
+    disabled; script spawn("Name", x, y, z) wakes them. Mirrored by compile.js."""
+    out = []
+    for e in elist:
+        try:
+            n = 0 if e.get("behavior") == "player" else max(0, min(MAX_POOL, int(float(e.get("pool") or 0))))
+        except (TypeError, ValueError, OverflowError):
+            n = 0
+        if not n:
+            out.append(e)
+            continue
+        for _ in range(n):
+            c = dict(e, startDisabled=True)
+            c.pop("pool", None)
+            out.append(c)
+    return out
+
+
 def export_scene(s, idx, meshes, warnings, sounds=(), scenes=(), scripts=()):
     ents = []
     behs = []
-    elist = s.get("entities", [])
+    elist = expand_pools(s.get("entities", []))
     names = {}
     for i, e in enumerate(elist):
         names.setdefault(e.get("name"), i)
@@ -783,13 +805,13 @@ def generate_scene_data(project):
     tb = rgb(project.get("titleBg"), (20, 10, 40))
     sfx_idx = [sound_index(sounds, sfx.get(ev)) for ev in SFX_EVENTS]
     parts.append("const PFGame pf_game = { %s, %s, %s, %d, %s, %d, scenes, %d, %d, {%d,%d,%d}, "
-                 "%s, %d, {%s}, %d, %s, %d };" % (
+                 "%s, %d, {%s}, %d, %s, %d, %d };" % (
         c_str(project.get("title", project.get("name", "PSXFORGE GAME"))[:24]),
         c_str(project.get("subtitle", "MADE WITH PSXFORGE")[:36]),
         refs["meshes"], len(mesh_entries), refs["textures"], len(tex_entries), len(scene_entries),
         clamp(int(project.get("lives", 3)), 1, 99), *tb,
         refs["sounds"], len(snd_entries), ",".join(map(str, sfx_idx)), sound_index(sounds, project.get("titleMusic")),
-        refs["scripts"], len(script_entries)))
+        refs["scripts"], len(script_entries), 1 if project.get("perfMeter") else 0))
     return "\n\n".join(parts) + "\n", warnings
 
 

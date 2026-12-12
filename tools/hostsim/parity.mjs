@@ -54,7 +54,7 @@ for (const m of inputs) {
   for (const k in BITS) inp[k] = !!(m & BITS[k]);
   const hud = g.step(inp);
   const ents = g.scene ? g.ents.map(e => ` ${e.x},${e.y},${e.z},${e.ry & 4095},${e.active ? 1 : 0}${e.hidden ? 1 : 0}`).join("") : "";
-  jsOut.push(`F ${g.frame} ${g.state} ${g.px} ${g.py} ${g.pz} ${g.pvy} ${g.score} ${g.coins} ${g.state === 0 ? -1 : g.lives} ${g.keys} ${g.collected} ${g.timeLeft} ${g.msgTimer}${ents}`);
+  jsOut.push(`F ${g.frame} ${g.state} ${g.px} ${g.py} ${g.pz} ${g.pvy} ${g.score} ${g.coins} ${g.state === 0 ? -1 : g.lives} ${g.keys} ${g.collected} ${g.timeLeft} ${g.msgTimer} ${g.vmOps}${ents}`);
   jsOut.push("H " + (hud?.texts || []).map(t => t.s.replace(/\n/g, "/")).join("|"));
 }
 const c = cOut.filter(l => l !== ""), j = jsOut;
@@ -65,8 +65,8 @@ for (let i = 0; i < Math.max(c.length, j.length); i++) {
   console.log(`MISMATCH at output line ${i}:\n  C : ${(c[i] || "<end>").slice(0, 400)}\n  JS: ${(j[i] || "<end>").slice(0, 400)}`);
   if (c[i]?.startsWith("F ") && j[i]?.startsWith("F ")) {
     const a = c[i].split(" "), b = j[i].split(" ");
-    const names = ["F", "frame", "state", "px", "py", "pz", "pvy", "score", "coins", "lives", "keys", "collected", "time_left", "msg_timer"];
-    for (let k = 0; k < Math.max(a.length, b.length); k++) if (a[k] !== b[k]) console.log(`  field ${names[k] || "entity " + (k - 14) + " (" + (p.scenes[g.sceneIdx]?.entities[k - 14]?.name ?? "?") + ")"}: C=${a[k]} JS=${b[k]}`);
+    const names = ["F", "frame", "state", "px", "py", "pz", "pvy", "score", "coins", "lives", "keys", "collected", "time_left", "msg_timer", "vm_ops"];
+    for (let k = 0; k < Math.max(a.length, b.length); k++) if (a[k] !== b[k]) console.log(`  field ${names[k] || "entity " + (k - 15) + " (" + (p.scenes[g.sceneIdx]?.entities[k - 15]?.name ?? "?") + ")"}: C=${a[k]} JS=${b[k]}`);
   }
   process.exit(1);
 }

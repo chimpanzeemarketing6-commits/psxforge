@@ -19,6 +19,7 @@
 #include <psxpad.h>
 #include <psxspu.h>
 #include <inline_c.h>
+#include <hwregs_c.h>
 #include "engine.h"
 
 /* ---- Configuration ------------------------------------------------------ */
@@ -58,6 +59,10 @@ static uint16_t tex_clut[MAX_TEXTURES];
 
 static uint8_t  pad_buff[2][34];
 static uint16_t pad_now, pad_prev;
+/* performance meter: scanlines (root counter 1 counts hblanks) */
+static uint16_t perf_t0;
+static int perf_cpu, perf_wait, frame_lines = 263;
+static int vm_ops, vm_ops_last;          /* script instructions run this / last frame */
 static int      stick_x, stick_y;
 
 /* ---- Game state --------------------------------------------------------- */
@@ -238,6 +243,8 @@ static void play_music(int idx) {
 
 static void video_init(void) {
 	ResetGraph(0);
+	TIMER_CTRL(1) = 0x0100;                  /* counter 1: count hblanks, free running */
+	frame_lines = GetVideoMode() == MODE_PAL ? 314 : 263;
 
 	SetDefDispEnv(&db[0].disp, 0, 0, SCREEN_W, SCREEN_H);
 	SetDefDrawEnv(&db[0].draw, SCREEN_W, 0, SCREEN_W, SCREEN_H);
@@ -310,8 +317,13 @@ static void draw_overlay(void) {
 }
 
 static void video_flip(void) {
+	uint16_t t1 = TIMER_VALUE(1);
 	DrawSync(0);
+	uint16_t t2 = TIMER_VALUE(1);
+	perf_cpu = (uint16_t)(t1 - perf_t0);     /* CPU work this frame          */
+	perf_wait = (uint16_t)(t2 - t1);         /* waiting for the GPU to finish */
 	VSync(0);
+	perf_t0 = TIMER_VALUE(1);
 	PutDispEnv(&db[db_active].disp);
 	DrawOTag(db[db_active].ot + OT_LEN - 1);
 
@@ -628,6 +640,43 @@ static void draw_scene(void) {
 
 /* ---- Scene control ------------------------------------------------------ */
 
+/* An entity's state as the stage starts */
+static void ent_reset(int i) {
+	const PFEntityDef *d = &scene->ents[i];
+	EntState *e = &ents[i];
+	e->x = d->x; e->y = d->y; e->z = d->z;
+	e->dx = e->dy = e->dz = 0;
+	e->rx = d->rx; e->ry = d->ry; e->rz = d->rz;
+	e->t = 0; e->vy = 0; e->mode = 0; e->inside = 0;
+	e->active = !(d->flags & FLAG_DISABLED);
+	e->hidden = (d->flags & FLAG_HIDDEN) != 0;
+	e->sinside = 0; e->noscript = 0;
+	e->x0 = e->ox = d->x; e->y0 = e->oy = d->y; e->z0 = e->oz = d->z;
+	e->pry = d->parent >= 0 ? scene->ents[d->parent].ry : 0;
+}
+
+/* script spawn(): wake the first inactive object with this name at x, y, z
+   (engine space), fresh as at stage start. Spawn pools are N copies with
+   the same name that start disabled. Returns its index or -1. */
+static int spawn_depth;
+static int spawn_obj(const char *name, int32_t x, int32_t y, int32_t z) {
+	for (int i = 0; i < scene->nents; i++) {
+		if (ents[i].active || i == player || strcmp(scene->names[i], name)) continue;
+		const PFEntityDef *d = &scene->ents[i];
+		EntState *e = &ents[i];
+		ent_reset(i);
+		e->active = 1;
+		e->x = e->x0 = e->ox = x; e->y = e->y0 = e->oy = y; e->z = e->z0 = e->oz = z;
+		if (d->script >= 0 && d->script < pf_game.nscripts) {
+			int nv = pf_game.scripts[d->script].nvars;
+			if (d->vars + nv <= MAX_SCRIPT_VARS) memcpy(script_vars + d->vars, scene->var_init + d->vars, nv * 4);
+		}
+		if (spawn_depth < 4) { spawn_depth++; script_call(i, CB_READY, 0); spawn_depth--; }
+		return i;
+	}
+	return -1;
+}
+
 static void scene_load(int idx) {
 	const PFGame *g = &pf_game;
 	if (idx < 0 || idx >= g->nscenes) idx = 0;
@@ -640,16 +689,7 @@ static void scene_load(int idx) {
 	int n = scene->nents < MAX_ENTS ? scene->nents : MAX_ENTS;
 	for (int i = 0; i < n; i++) {
 		const PFEntityDef *d = &scene->ents[i];
-		EntState *e = &ents[i];
-		e->x = d->x; e->y = d->y; e->z = d->z;
-		e->dx = e->dy = e->dz = 0;
-		e->rx = d->rx; e->ry = d->ry; e->rz = d->rz;
-		e->t = 0; e->vy = 0; e->mode = 0; e->inside = 0;
-		e->active = !(d->flags & FLAG_DISABLED);
-		e->hidden = (d->flags & FLAG_HIDDEN) != 0;
-		e->sinside = 0; e->noscript = 0;
-		e->x0 = e->ox = d->x; e->y0 = e->oy = d->y; e->z0 = e->oz = d->z;
-		e->pry = d->parent >= 0 ? scene->ents[d->parent].ry : 0;
+		ent_reset(i);
 		if (d->behavior == BEH_PLAYER && player < 0) player = i;
 		if (d->behavior == BEH_COLLECT) to_collect++;
 	}
@@ -889,7 +929,7 @@ static void obj_box(int i, Box *b) {
 	if (i == player) player_box(b); else ent_box(i, b);
 }
 
-static int32_t builtin(int id, int self, const PFScript *s, int32_t *a) {
+__attribute__((noinline)) static int32_t builtin(int id, int self, const PFScript *s, int32_t *a) {
 	int32_t x, y, z, tx, ty, tz;
 	switch (id) {
 	case 0: return isin(deg_to_ang(a[0]) & 4095);
@@ -954,11 +994,14 @@ static int32_t builtin(int id, int self, const PFScript *s, int32_t *a) {
 		return 0;
 	case 23: spawn_x = a[0]; spawn_y = -a[1]; spawn_z = -a[2]; return 0;
 	case 24: set_active(a[0], 1); return 0;
+	case 25:
+		if (a[0] < 0 || a[0] >= s->nstrings) return -1;
+		return spawn_obj(s->strings[a[0]], a[1], -a[2], -a[3]);
 	}
 	return 0;
 }
 
-static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1 };
+static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4 };
 
 static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 	printf("script error: %s in '%s' (object %d, at %d)\n", why, s->name, ent, pc);
@@ -966,7 +1009,7 @@ static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 }
 
 /* Calls callback `cb` of entity `ent`'s script. Returns its result. */
-static int32_t script_call(int ent, int cb, int32_t arg) {
+__attribute__((noinline)) static int32_t script_call(int ent, int cb, int32_t arg) {
 	const PFEntityDef *d = &scene->ents[ent];
 	if (d->script < 0 || d->script >= pf_game.nscripts || ents[ent].noscript) return 0;
 	const PFScript *s = &pf_game.scripts[d->script];
@@ -985,9 +1028,10 @@ static int32_t script_call(int ent, int cb, int32_t arg) {
 	int32_t a, b;
 #define POP()   (st[--sp])
 #define PUSH(v) (st[sp++] = (v))
+#define LEAVE(v) do { vm_ops += VM_BUDGET - budget; return (v); } while (0)
 	for (;;) {
-		if (--budget < 0) { script_fail(ent, s, "too many steps (endless loop?)", pc); return 0; }
-		if (sp > VM_STACK - 8) { script_fail(ent, s, "stack overflow", pc); return 0; }
+		if (--budget < 0) { script_fail(ent, s, "too many steps (endless loop?)", pc); LEAVE(0); }
+		if (sp > VM_STACK - 8) { script_fail(ent, s, "stack overflow", pc); LEAVE(0); }
 		int op = code[pc++];
 		switch (op) {
 		case OP_NOP: break;
@@ -1032,7 +1076,7 @@ static int32_t script_call(int ent, int cb, int32_t arg) {
 		case OP_JNZ: a = POP(); pc = a ? (code[pc] | (code[pc + 1] << 8)) : pc + 2; break;
 		case OP_CALL:
 			f = &s->funcs[code[pc++]];
-			if (nf >= VM_FRAMES || sp + f->nlocals > VM_STACK - 8) { script_fail(ent, s, "calls nested too deep", pc); return 0; }
+			if (nf >= VM_FRAMES || sp + f->nlocals > VM_STACK - 8) { script_fail(ent, s, "calls nested too deep", pc); LEAVE(0); }
 			fr[nf].pc = pc; fr[nf].bp = bp; nf++;
 			bp = sp - f->nargs;
 			for (int k = f->nargs; k < f->nlocals; k++) st[sp++] = 0;
@@ -1041,7 +1085,7 @@ static int32_t script_call(int ent, int cb, int32_t arg) {
 		case OP_RET:
 			a = POP();
 			sp = bp;
-			if (nf == 0) return a;
+			if (nf == 0) LEAVE(a);
 			nf--; pc = fr[nf].pc; bp = fr[nf].bp;
 			PUSH(a);
 			break;
@@ -1050,7 +1094,7 @@ static int32_t script_call(int ent, int cb, int32_t arg) {
 			int n = id < (int)sizeof(builtin_nargs) ? builtin_nargs[id] : 0;
 			sp -= n;
 			a = builtin(id, ent, s, st + sp);
-			if (ents[ent].noscript) return 0;
+			if (ents[ent].noscript) LEAVE(0);
 			PUSH(a);
 			break;
 		}
@@ -1059,11 +1103,12 @@ static int32_t script_call(int ent, int cb, int32_t arg) {
 		case OP_PRINTS: a = code[pc] | (code[pc + 1] << 8); pc += 2; if (a < s->nstrings) printf("%s", s->strings[a]); break;
 		case OP_PRINTI: printf("%d", (int)POP()); break;
 		case OP_PRINTNL: printf("\n"); break;
-		default: script_fail(ent, s, "bad instruction", pc - 1); return 0;
+		default: script_fail(ent, s, "bad instruction", pc - 1); LEAVE(0);
 		}
 	}
 #undef POP
 #undef PUSH
+#undef LEAVE
 }
 
 /* ---- Behaviours --------------------------------------------------------- */
@@ -1383,6 +1428,10 @@ static void draw_hud(void) {
 	}
 	text(8, 28, "%s", line);
 	if (scene->time_limit) text(SCREEN_W - 80, 12, "TIME %3d", (time_left + 59) / 60);
+	if (pf_game.flags & GAME_PERF_METER) {
+		text(SCREEN_W - 112, 20, "CPU %3d%% GPU %3d%%", perf_cpu * 100 / frame_lines, perf_wait * 100 / frame_lines);
+		text(SCREEN_W - 112, 28, "SCRIPT %5d OPS", vm_ops_last);
+	}
 	if (msg_timer > 0 && msg_text) {
 		hud_box_y0 = 172; hud_box_y1 = 228;
 		text(16, 180, "%s", msg_text);
@@ -1398,6 +1447,7 @@ int main(void) {
 	go_title();
 
 	for (;;) {
+		vm_ops_last = vm_ops; vm_ops = 0;
 		input_poll();
 		frame++;
 		state_timer++;

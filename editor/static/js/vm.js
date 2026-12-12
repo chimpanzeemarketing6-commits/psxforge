@@ -13,7 +13,7 @@ const OPS = ["NOP", "PUSH8", "PUSH16", "PUSH32", "POP", "DUP", "LDL", "STL", "LD
   "PRINTS", "PRINTI", "PRINTNL"];
 const O = Object.fromEntries(OPS.map((n, i) => [n, i]));
 const VM_STACK = 160, VM_FRAMES = 16, VM_BUDGET = 20000, FP = 8, COYOTE = 6;
-const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1];
+const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4];
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
 const idiv = (a, b) => Math.trunc(a / b);
 
@@ -216,6 +216,9 @@ function builtin(g, id, self, s, a) {
     }
     case 23: g.spawn = [a[0], -a[1] | 0, -a[2] | 0]; return 0;
     case 24: g.setActive(a[0], true); return 0;
+    case 25:
+      if (a[0] < 0 || a[0] >= s.strings.length) return -1;
+      return g.spawnObj(s.strings[a[0]], a[1], -a[2], -a[3]);
   }
   return 0;
 }
@@ -243,8 +246,8 @@ export function scriptCall(g, ent, cb, arg) {
   for (let k = f.nargs; k < f.nlocals; k++) st[sp++] = 0;
   let pc = f.addr, a, b;
   for (;;) {
-    if (--budget < 0) { fail(g, ent, s, "too many steps (endless loop?)", pc); return 0; }
-    if (sp > VM_STACK - 8) { fail(g, ent, s, "stack overflow", pc); return 0; }
+    if (--budget < 0) { fail(g, ent, s, "too many steps (endless loop?)", pc); { g.vmOps += VM_BUDGET - budget; return 0; } }
+    if (sp > VM_STACK - 8) { fail(g, ent, s, "stack overflow", pc); { g.vmOps += VM_BUDGET - budget; return 0; } }
     const op = code[pc++];
     switch (op) {
       case O.NOP: break;
@@ -286,7 +289,7 @@ export function scriptCall(g, ent, cb, arg) {
       case O.JNZ: a = st[--sp]; pc = a ? (code[pc] | (code[pc + 1] << 8)) : pc + 2; break;
       case O.CALL:
         f = s.funcs[code[pc++]];
-        if (nf >= VM_FRAMES || sp + f.nlocals > VM_STACK - 8) { fail(g, ent, s, "calls nested too deep", pc); return 0; }
+        if (nf >= VM_FRAMES || sp + f.nlocals > VM_STACK - 8) { fail(g, ent, s, "calls nested too deep", pc); { g.vmOps += VM_BUDGET - budget; return 0; } }
         frPc[nf] = pc; frBp[nf] = bp; nf++;
         bp = sp - f.nargs;
         for (let k = f.nargs; k < f.nlocals; k++) st[sp++] = 0;
@@ -295,7 +298,7 @@ export function scriptCall(g, ent, cb, arg) {
       case O.RET:
         a = st[--sp];
         sp = bp;
-        if (nf === 0) return a;
+        if (nf === 0) { g.vmOps += VM_BUDGET - budget; return a; }
         nf--; pc = frPc[nf]; bp = frBp[nf];
         st[sp++] = a;
         break;
@@ -304,7 +307,7 @@ export function scriptCall(g, ent, cb, arg) {
         const cnt = id < BUILTIN_NARGS.length ? BUILTIN_NARGS[id] : 0;
         sp -= cnt;
         a = builtin(g, id, ent, s, Array.from(st.subarray(sp, sp + cnt)));
-        if (g.ents[ent].noscript) return 0;
+        if (g.ents[ent].noscript) { g.vmOps += VM_BUDGET - budget; return 0; }
         st[sp++] = a;
         break;
       }
@@ -313,7 +316,7 @@ export function scriptCall(g, ent, cb, arg) {
       case O.PRINTS: a = code[pc] | (code[pc + 1] << 8); pc += 2; if (a < s.strings.length) g.printBuf += s.strings[a]; break;
       case O.PRINTI: g.printBuf += String(st[--sp]); break;
       case O.PRINTNL: g.log(g.printBuf, "print"); g.printBuf = ""; break;
-      default: fail(g, ent, s, "bad instruction", pc - 1); return 0;
+      default: fail(g, ent, s, "bad instruction", pc - 1); { g.vmOps += VM_BUDGET - budget; return 0; }
     }
   }
 }

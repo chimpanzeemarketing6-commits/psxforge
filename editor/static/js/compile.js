@@ -203,11 +203,25 @@ export function scriptVarValues(r, e) {
   });
 }
 
+// Same as export.py expand_pools(): an entity with "pool": N becomes N
+// copies with the same name that start disabled, for script spawn().
+export const MAX_POOL = 64;
+export function expandPools(list) {
+  const out = [];
+  for (const e of list) {
+    const n = e.behavior === "player" ? 0 : Math.max(0, Math.min(MAX_POOL, Math.trunc(+e.pool || 0)));
+    if (!n) { out.push(e); continue; }
+    for (let k = 0; k < n; k++) { const c = { ...e, startDisabled: true }; delete c.pool; out.push(c); }
+  }
+  return out;
+}
+
 // scripts: [{name, ...compiler result}] in project order (missing/broken ones: { name, ok: false, vars: [] })
-export function compileScene(s, meshes, sounds = [], nscenes = 1, scripts = []) {
+// pools: expand spawn pools like the exporter (off for editor views, where indices must match the entity list)
+export function compileScene(s, meshes, sounds = [], nscenes = 1, scripts = [], pools = true) {
   const L = norm(toEngine(s.lightDir || [0.4, 1, -0.3])).map(x => Math.round(x * ONE));
   const cam = s.camera || {};
-  const list = s.entities || [];
+  const list = pools ? expandPools(s.entities || []) : (s.entities || []);
   const names = new Map();
   list.forEach((e, i) => { if (!names.has(e.name)) names.set(e.name, i); });
   const actions = [], strings = [], varInit = [];

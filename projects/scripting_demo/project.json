@@ -19051,6 +19051,47 @@
       0,
       0
      ],
+     "scale": 0.7,
+     "solid": true,
+     "hidden": false,
+     "params": {},
+     "name": "Turret",
+     "mesh": 8,
+     "behavior": "static",
+     "pos": [
+      -300,
+      0,
+      -450
+     ],
+     "script": "turret"
+    },
+    {
+     "rot": [
+      0,
+      0,
+      0
+     ],
+     "scale": 0.5,
+     "solid": false,
+     "hidden": false,
+     "params": {},
+     "name": "Bullet",
+     "mesh": 2,
+     "behavior": "static",
+     "pos": [
+      -300,
+      40,
+      -450
+     ],
+     "script": "bullet",
+     "pool": 6
+    },
+    {
+     "rot": [
+      0,
+      0,
+      0
+     ],
      "scale": 1,
      "solid": false,
      "hidden": false,
@@ -19085,6 +19126,14 @@
   {
    "name": "switch",
    "source": "# Press X while touching to open or close the gate.\nvar gate = null\n\nfunc _ready():\n    gate = find(\"Gate\")\n\nfunc _on_interact(other):\n    if gate == null:\n        return\n    gate.active = not gate.active\n    play_sound(\"door\")\n    if gate.active:\n        message(\"GATE CLOSED\")\n    else:\n        message(\"GATE OPEN\")\n"
+  },
+  {
+   "name": "turret",
+   "source": "# Fires a bullet from the spawn pool every \"rate\" frames.\nexport var rate = 45\nvar t = 0\n\nfunc _process():\n    t += 1\n    ry += 2\n    if t % rate == 0:\n        var b = spawn(\"Bullet\", x, y + 40, z)\n        if b != null:\n            b.ry = ry\n"
+  },
+  {
+   "name": "bullet",
+   "source": "# Flies forward, then returns to the pool.\nexport var speed = 6\nvar life = 0\n\nfunc _ready():\n    life = 0\n\nfunc _process():\n    life += 1\n    x += sin(ry) * speed / ONE\n    z += cos(ry) * speed / ONE\n    if life > 90:\n        destroy(self)\n\nfunc _on_enter(other):\n    hurt()\n    destroy(self)\n"
   },
   {
    "name": "guard",
