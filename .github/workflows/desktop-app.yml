@@ -59,7 +59,13 @@ jobs:
           $data = Join-Path $env:RUNNER_TEMP "psxdata"
           $p = Start-Process -FilePath "dist\PSXForge.exe" -ArgumentList "--self-test","--data-dir",$data -Wait -PassThru
           Get-Content (Join-Path $data "psxforge.log") -ErrorAction SilentlyContinue
-          if ($p.ExitCode -ne 0) { throw "self-test failed ($($p.ExitCode))" }
+          if ($p.ExitCode -ne 0) {
+            # a crash in the .NET window code (exit 0xE0434352) is only described in the event log
+            Get-WinEvent -LogName Application -MaxEvents 30 -ErrorAction SilentlyContinue |
+              Where-Object { $_.ProviderName -in '.NET Runtime', 'Application Error', 'Windows Error Reporting' } |
+              Select-Object -First 4 | ForEach-Object { "---- $($_.ProviderName) $($_.TimeCreated)"; $_.Message }
+            throw "self-test failed ($($p.ExitCode))"
+          }
 
       - name: Self-test (macOS)
         if: runner.os == 'macOS'

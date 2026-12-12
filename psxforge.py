@@ -287,10 +287,14 @@ def main():
                                    min_size=(1024, 640), background_color="#16181d")
     api.window = window
     result = {}
+    # Window icon: only GTK/Qt (Linux) take a PNG. Windows would hand it to
+    # System.Drawing.Icon, which needs an .ico and throws; there and on macOS the
+    # icon PyInstaller embedded in the .exe / .app is used instead.
     icon = os.path.join(ROOT, "app", "icon.png")
+    use_icon = sys.platform.startswith("linux") and os.path.isfile(icon)
     webview.start(self_test if a.self_test else None, (window, result) if a.self_test else None,
                   private_mode=False, storage_path=os.path.join(data_dir, ".webview"), debug=a.debug,
-                  icon=icon if os.path.isfile(icon) else None)
+                  icon=icon if use_icon else None)
     srv.shutdown()
     if a.self_test:
         return 0 if result.get("ok") else 1
