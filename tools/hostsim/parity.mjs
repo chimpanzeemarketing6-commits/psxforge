@@ -74,6 +74,7 @@ for (const m of inputs) {
   jsOut.push(`F ${g.frame} ${g.state} ${g.px} ${g.py} ${g.pz} ${g.pvy} ${g.score} ${g.coins} ${g.state === 0 ? -1 : g.lives} ${g.keys} ${g.collected} ${g.timeLeft} ${g.msgTimer} ${g.vmOps}${ents}`);
   jsOut.push("H " + (hud?.texts || []).map(t => t.s.replace(/\n/g, "/")).join("|"));
 }
+if (process.env.PARITY_DUMP) fs.writeFileSync(process.env.PARITY_DUMP, jsOut.join("\n"));   // Play mode's per-frame states, HUD and prints
 const c = cOut.filter(l => l !== ""), j = jsOut;
 let diffs = 0;
 for (let i = 0; i < Math.max(c.length, j.length); i++) {

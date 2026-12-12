@@ -4,8 +4,8 @@
 import { isin, icos } from "./compile.js";
 const SAVE_GLOBALS = 32;   // game.js / engine.h
 
-export const CB = { READY: 0, PROCESS: 1, ENTER: 2, EXIT: 3, INTERACT: 4 };
-export const CALLBACKS = ["_ready", "_process", "_on_enter", "_on_exit", "_on_interact"];
+export const CB = { READY: 0, PROCESS: 1, ENTER: 2, EXIT: 3, INTERACT: 4, CHOICE: 5 };
+export const CALLBACKS = ["_ready", "_process", "_on_enter", "_on_exit", "_on_interact", "_on_choice"];
 const OPS = ["NOP", "PUSH8", "PUSH16", "PUSH32", "POP", "DUP", "LDL", "STL", "LDV", "STV",
   "LDG", "STG", "LDP", "STP", "LDEP", "STEP",
   "ADD", "SUB", "MUL", "DIV", "MOD", "EQ", "NE", "LT", "LE", "GT", "GE",
@@ -14,7 +14,7 @@ const OPS = ["NOP", "PUSH8", "PUSH16", "PUSH32", "POP", "DUP", "LDL", "STL", "LD
   "PRINTS", "PRINTI", "PRINTNL"];
 const O = Object.fromEntries(OPS.map((n, i) => [n, i]));
 const VM_STACK = 160, VM_FRAMES = 16, VM_BUDGET = 20000, FP = 8, COYOTE = 6;
-const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1];
+const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0];
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
 const idiv = (a, b) => Math.trunc(a / b);
 
@@ -232,6 +232,14 @@ function builtin(g, id, self, s, a) {
     case 31: g.animPlay(a[0], true); return 0;
     case 32: g.animPlay(a[0], false); return 0;
     case 33: return a[0] >= 0 && a[0] < g.ents.length && g.ents[a[0]].aon ? 1 : 0;
+    case 34:
+    case 35: {
+      const s0 = a[0] >= 0 && a[0] < s.strings.length ? s.strings[a[0]] : null;
+      const s1 = a[1] >= 0 && a[1] < s.strings.length ? s.strings[a[1]] : null;
+      if (id === 34) g.talkSay(s0, s1); else g.talkAsk(self, s0, s1);
+      return 0;
+    }
+    case 36: return g.talkQ.length > 0 ? 1 : 0;
   }
   return 0;
 }

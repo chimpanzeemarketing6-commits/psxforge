@@ -87,6 +87,7 @@ export function validateProject(p) {
           if (["enable", "disable", "toggle"].includes(a.type) && !names.has(a.target)) add("error", `${n} (${a.type}) has no target, or its target was renamed/deleted.`, where(i));
           if ((a.type === "sound") && soundIndex(sounds, a.sound) < 0) add("warn", `${n} plays a missing sound.`, where(i));
           if (a.type === "message" && !String(a.text || "").trim()) add("info", `${n} shows an empty message.`, where(i));
+          if (a.type === "dialogue" && !String(a.text || "").trim()) add("warn", `${n} has a dialogue action with no text.`, where(i));
           if (a.type === "scene" && (a.scene ?? 0) >= p.scenes.length) add("error", `${n} goes to a scene that doesn't exist.`, where(i));
         });
       }

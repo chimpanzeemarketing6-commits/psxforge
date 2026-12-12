@@ -95,7 +95,7 @@ Each scene is a list of entities. Each entity has a mesh, a transform and a **be
 
 **Entity options:** *Solid*, *Hidden*, *Blob shadow* (a dark circle on the ground under it), *Starts disabled* (not there until a trigger enables it) and, for enemies, *Stompable* (jumping on it defeats it and bounces you up).
 
-**Trigger actions** are edited in the inspector and run in order: show a **message** box, **enable**, **disable** or **toggle** another entity (open a gate, make a bridge appear), **teleport** the player, set a **checkpoint**, go to another **scene**, play a **sound**, change the **music**, add **score** or **lives**, **hurt** the player, or **clear** the stage. Dotted lines in the viewport link a trigger to the entities it affects.
+**Trigger actions** are edited in the inspector and run in order: show a **message** box, **enable**, **disable** or **toggle** another entity (open a gate, make a bridge appear), **teleport** the player, set a **checkpoint**, go to another **scene**, play a **sound**, change the **music**, start a **dialogue**, add **score** or **lives**, **hurt** the player, or **clear** the stage. Dotted lines in the viewport link a trigger to the entities it affects.
 
 **Scene settings:** camera mode (*follow* with L1/R1 rotation, *fixed*, *side-scroller* where the player moves only left and right, or *top-down*), **fog** (colour, start and end; faces past the end aren't drawn), a **time limit**, background **music**, lighting and death height.
 
@@ -134,19 +134,32 @@ func _on_enter(other):       # the player touched this object
     destroy(self)
 ```
 
-**Callbacks:** `_ready()` runs once at stage start, `_process()` runs every frame, and `_on_enter(other)`, `_on_exit(other)` and `_on_interact(other)` (✕ pressed while touching) run on player contact. Scripts run alongside the object's behaviour, so a `static` object is a blank slate.
+**Callbacks:** `_ready()` runs once at stage start, `_process()` runs every frame, and `_on_enter(other)`, `_on_exit(other)` and `_on_interact(other)` (✕ pressed while touching) run on player contact. `_on_choice(i)` gets the answer to an `ask()`. Scripts run alongside the object's behaviour, so a `static` object is a blank slate.
 
 **Language:** whole numbers only (32-bit). Use `var` and `export var` (object variables), `func`, and locals with `var` inside functions. Control flow: `if`/`elif`/`else`, `while`, `for i in range(n)` or `range(a, b)`, `break`, `continue`, `return` and `pass`. Operators: `+ - * / %` (integer; dividing by 0 gives 0), comparisons, `and or not`, and `& | ^ << >> ~`. `self` is this object and `player` is the player. `find("Name")` returns another object, `null` (−1) means none, and `obj.x` reads or writes its properties.
 
 **Properties** (editor axes, Y up, angles in degrees): `x y z rx ry rz active visible vel_y`, plus read-only `grounded start_x start_y start_z`. **Game values:** `score coins lives keys gems time_left`, plus read-only `frame scene`.
 
-**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)`, `spawn("Name", x, y, z)`, `save_game()`, `load_game()`, `has_save()`, `get_global(i)`, `set_global(i, v)`, `play_anim(obj)`, `stop_anim(obj)`, `anim_playing(obj)` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
+**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)`, `spawn("Name", x, y, z)`, `save_game()`, `load_game()`, `has_save()`, `get_global(i)`, `set_global(i, v)`, `play_anim(obj)`, `stop_anim(obj)`, `anim_playing(obj)`, `say("NAME", "text")`, `ask("question", "YES|NO")`, `talking()` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
 
 **Limits:** each callback may run 20,000 instructions per frame, with 16 nested calls, 128 object variables and 64 locals per script, and 4,096 script variables per scene. The compiler is `exporter/psxscript.py`; run `python3 exporter/psxscript.py file.psx` to compile one from the command line.
 
 **Spawning at runtime:** the PS1 has no memory to spare for creating objects on the fly, so PSXForge uses **spawn pools**. Give an object (a bullet, a particle, an enemy) a **Spawn pool** size N in the Inspector. The game then holds N hidden copies of it. `spawn("Bullet", x, y, z)` wakes the first free copy at that spot, resets it, runs its `_ready()` and returns it, or returns `null` when all N are in use. `destroy(obj)` puts a copy back in the pool. A pool can hold up to 64 copies, and the copies count towards the 256-object limit. The player can't be pooled. The **turret** script in scripting_demo shows this.
 
 **Performance:** tick **Perf meter** in the Game settings to draw `CPU nn% GPU nn%` and `SCRIPT nnnn OPS` in a corner of the screen, on the PS1 and in Play mode. On hardware, CPU is the share of the frame spent in game logic and drawing setup, measured with root counter 1, and GPU is the time spent waiting for drawing to finish. While Play mode runs, the status bar estimates the scripts' share of the PS1's CPU time. Measured on the real runtime compiled for the R3000, one script instruction costs about 60 MIPS instructions with dispatch, so 1,000 ops per frame take about 2% of the CPU at 60 fps. The scripting_demo scripts use about 1%.
+
+**Dialogue and choices:** `say("GUIDE", "Hello!")` opens a dialogue box with the speaker's name. The game waits while it's open: the text types out, ✕ shows it all and then the next page. A blank line in the text (`"Hi.\n\nBye."`) starts a new page, and long text runs on to more pages. Several `say()` calls in a row queue up. `ask("OPEN THE GATE?", "YES|NO")` shows a menu of 2 to 4 options; when the player picks one, the same object's `_on_choice(i)` runs with 0 for the first option, and it can `say()` or `ask()` again for branching conversations. `talking()` is true while a box is open. Objects without scripts can do the same with a trigger's **Dialogue** action (speaker plus text).
+
+```
+func _on_interact(other):
+    say("OLD MAN", "The gate has been shut for years.\n\nShall I open it?")
+    ask("OPEN THE GATE?", "YES|NO")
+
+func _on_choice(i):
+    if i == 0:
+        find("Gate").active = false
+        say("OLD MAN", "There you go.")
+```
 
 **Debugging:** click a line number in a script to set a breakpoint (a red dot; a click on a blank line moves to the next line with code). Press Play: when a breakpoint line runs, the game pauses and the **Debugger** panel shows where, the call stack, the locals, the object's variables and the game globals. Values that changed since the previous line are highlighted. **Step over** (F10), **Step in** (F11) and **Step out** (Shift+F11) move line by line; **Continue** (F8) runs to the next breakpoint, and **⏸ Pause** (F8) stops at the next script line that runs. Type a name under **Watch** to keep an eye on it. Script errors such as an endless loop also pause there while breakpoints are set. How it works: while breakpoints are set, Play mode records each line a frame's scripts run, with the values they see, and pauses after a frame that hit one. Stepping walks through that frame's lines, so the game view shows the end of the frame. Recording reads values only, so the game plays exactly as before. Breakpoints are kept per project in the editor, not in the project file.
 

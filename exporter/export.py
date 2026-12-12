@@ -34,7 +34,7 @@ RUNTIME = os.path.join(ROOT, "runtime")
 BEHAVIORS = ["static", "player", "spinner", "collect", "patrol", "goal", "mover", "hazard",
              "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin", "part"]
 ACTIONS = ["message", "enable", "disable", "toggle", "teleport", "scene", "sound",
-           "checkpoint", "score", "life", "hurt", "clear", "music", "animate"]
+           "checkpoint", "score", "life", "hurt", "clear", "music", "animate", "dialogue"]
 ANIM_MODES = ["loop", "once", "pingpong"]
 SFX_EVENTS = ["jump", "coin", "gem", "hurt", "stomp", "spring", "key", "door",
               "checkpoint", "clear", "select", "message", "1up"]
@@ -73,7 +73,7 @@ def deg_to_ang(d):
 
 def c_str(s):
     s = s.encode("ascii", "replace").decode("ascii")
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\f", "\\f") + '"'
 
 
 def rgb(c, default=(128, 128, 128)):
@@ -657,6 +657,11 @@ def export_actions(e, names, sounds, scenes, strings, warnings):
             vb = clamp(int(a.get("frames", 180)), 0, 32767)
         elif t in ("teleport", "checkpoint"):
             va, vb, vc = (i16(x, what + " action position") for x in to_engine(a.get("pos", [0, 0, 0])))
+        elif t == "dialogue":
+            va = len(strings)
+            strings.append(str(a.get("speaker", "")).upper().strip()[:psxscript.DIALOGUE_NAME])
+            vb = len(strings)
+            strings.append(psxscript.wrap_pages(a.get("text", "")))
         elif t == "scene":
             va = clamp(int(a.get("scene", 0)), 0, max(0, len(scenes) - 1))
         elif t in ("sound", "music"):

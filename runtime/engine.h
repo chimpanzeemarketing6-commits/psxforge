@@ -101,6 +101,7 @@ enum {
 	ACT_CLEAR,        /* finish the stage                                   */
 	ACT_MUSIC,        /* play sound a as music (-1 = stop)                  */
 	ACT_ANIMATE,      /* target's animation plays from the start            */
+	ACT_DIALOGUE,     /* a = speaker string, b = pages (split by '\f')      */
 	ACT_COUNT
 };
 
@@ -117,7 +118,7 @@ typedef struct {
 	uint8_t  nargs, nlocals;
 } PFFunc;
 
-enum { CB_READY = 0, CB_PROCESS, CB_ENTER, CB_EXIT, CB_INTERACT, CB_COUNT };
+enum { CB_READY = 0, CB_PROCESS, CB_ENTER, CB_EXIT, CB_INTERACT, CB_CHOICE, CB_COUNT };
 
 typedef struct {
 	const char         *name;

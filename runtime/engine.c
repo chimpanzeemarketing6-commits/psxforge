@@ -74,7 +74,7 @@ static int      stick_x, stick_y;
 
 /* ---- Game state --------------------------------------------------------- */
 
-enum { ST_TITLE, ST_PLAY, ST_DEAD, ST_CLEAR, ST_WIN, ST_GAMEOVER, ST_PAUSE };
+enum { ST_TITLE, ST_PLAY, ST_DEAD, ST_CLEAR, ST_WIN, ST_GAMEOVER, ST_PAUSE, ST_TALK };
 
 typedef struct {
 	int32_t x, y, z;        /* current world position                  */
@@ -107,6 +107,7 @@ static int lives, collected, to_collect, coins, score, keys;
 static int frame, fade, time_left;
 static const char *msg_text;
 static int msg_timer;
+static int talk_n, talk_shown, talk_sel;   /* dialogue queue length, typed characters, menu choice */
 static int pending_scene = -1;
 
 /* Player */
@@ -170,6 +171,16 @@ static void text(int x, int y, const char *fmt, ...) {
 	va_start(ap, fmt);
 	vsnprintf(hud_buf[hud_n], sizeof(hud_buf[0]), fmt, ap);
 	va_end(ap);
+	hud_x[hud_n] = x; hud_y[hud_n] = y; hud_n++;
+}
+/* pre + the first n characters of s (PSn00bSDK's printf has no "%.*s") */
+static void text_n(int x, int y, const char *pre, const char *s, int n) {
+	if (hud_n >= MAX_TEXT) return;
+	char *d = hud_buf[hud_n];
+	int k = 0, lim = (int)sizeof(hud_buf[0]) - 1;
+	while (*pre && k < lim) d[k++] = *pre++;
+	while (n-- > 0 && *s && k < lim) d[k++] = *s++;
+	d[k] = 0;
 	hud_x[hud_n] = x; hud_y[hud_n] = y; hud_n++;
 }
 /* Centred single line */
@@ -984,6 +995,7 @@ static void scene_load(int idx) {
 	collected = to_collect = 0;
 	keys = 0;
 	msg_text = 0; msg_timer = 0;
+	talk_n = 0;
 	int n = scene->nents < MAX_ENTS ? scene->nents : MAX_ENTS;
 	for (int i = 0; i < n; i++) {
 		const PFEntityDef *d = &scene->ents[i];
@@ -1108,6 +1120,61 @@ static void set_active(int t, int on) {
 	if (!on && ground_ent == t) { grounded = 0; ground_ent = -1; }
 }
 
+/* ---- Dialogue -----------------------------------------------------------
+ * say(), ask() and the dialogue action queue pages. While any are queued the
+ * game is in ST_TALK: the world waits, text types out, X shows the next page,
+ * and the answer to a choice goes to the asking object's _on_choice(i).
+ * Same as game.js. */
+#define TALK_MAX 16
+typedef struct { const char *who, *txt, *opts; int16_t len, owner; } TalkPage;
+static TalkPage talk_q[TALK_MAX];
+
+static void talk_say(const char *who, const char *txt) {
+	if (!txt) return;
+	for (;;) {
+		const char *e = txt;
+		while (*e && *e != '\f') e++;
+		if (e > txt && talk_n < TALK_MAX) {
+			TalkPage *p = &talk_q[talk_n++];
+			p->who = who; p->txt = txt; p->len = (int16_t)(e - txt); p->opts = 0; p->owner = -1;
+		}
+		if (!*e) break;
+		txt = e + 1;
+	}
+}
+
+static void talk_ask(int owner, const char *q, const char *opts) {
+	if (!q || !opts || talk_n >= TALK_MAX) return;
+	TalkPage *p = &talk_q[talk_n++];
+	p->who = 0; p->txt = q; p->len = (int16_t)strlen(q); p->opts = opts; p->owner = (int16_t)owner;
+}
+
+static int talk_nopts(const char *o) {
+	int n = 1;
+	for (; *o; o++) if (*o == '|') n++;
+	return n;
+}
+
+static void draw_talk(void) {
+	const TalkPage *p = &talk_q[0];
+	hud_box_y0 = 152; hud_box_y1 = 228;
+	if (p->opts) {
+		text_n(16, 158, "", p->txt, p->len);
+		const char *o = p->opts;
+		for (int k = 0; *o; k++) {
+			const char *e = o;
+			while (*e && *e != '|') e++;
+			text_n(24, 178 + k * 10, k == talk_sel ? "> " : "  ", o, (int)(e - o));
+			o = *e ? e + 1 : e;
+		}
+	} else {
+		int y = 158;
+		if (p->who && p->who[0]) { text(16, y, "%s", p->who); y += 12; }
+		text_n(16, y, "", p->txt, imin(talk_shown, p->len));
+		if (talk_shown >= p->len && ((frame >> 4) & 1)) text(296, 216, ">");
+	}
+}
+
 static void run_actions(int first, int count) {
 	for (int k = 0; k < count; k++) {
 		int i = first + k;
@@ -1131,6 +1198,10 @@ static void run_actions(int first, int count) {
 		case ACT_CLEAR:   clear_stage(); break;
 		case ACT_MUSIC:   play_music(a->a); break;
 		case ACT_ANIMATE: anim_play(a->target, 1); break;
+		case ACT_DIALOGUE:
+			if (a->b >= 0 && a->b < scene->nstrings)
+				talk_say(a->a >= 0 && a->a < scene->nstrings ? scene->strings[a->a] : 0, scene->strings[a->b]);
+			break;
 		}
 	}
 }
@@ -1365,11 +1436,19 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 	case 31: anim_play(a[0], 1); return 0;
 	case 32: anim_play(a[0], 0); return 0;
 	case 33: return a[0] >= 0 && a[0] < scene->nents && ents[a[0]].aon;
+	case 34:
+	case 35: {
+		const char *s0 = a[0] >= 0 && a[0] < s->nstrings ? s->strings[a[0]] : 0;
+		const char *s1 = a[1] >= 0 && a[1] < s->nstrings ? s->strings[a[1]] : 0;
+		if (id == 34) talk_say(s0, s1); else talk_ask(self, s0, s1);
+		return 0;
+	}
+	case 36: return talk_n > 0;
 	}
 	return 0;
 }
 
-static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1 };
+static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0 };
 
 static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 	printf("script error: %s in '%s' (object %d, at %d)\n", why, s->name, ent, pc);
@@ -1884,8 +1963,35 @@ int main(void) {
 				scene_load(s); snap_camera();
 			}
 			draw_hud();
-			if (PRESSED(PAD_START) && state == ST_PLAY) { state = ST_PAUSE; pause_sel = 0; sfx(SFX_SELECT); }
+			if (talk_n && state == ST_PLAY) { state = ST_TALK; talk_shown = 0; talk_sel = 0; sfx(SFX_MESSAGE); }
+			else if (PRESSED(PAD_START) && state == ST_PLAY) { state = ST_PAUSE; pause_sel = 0; sfx(SFX_SELECT); }
 			break;
+
+		case ST_TALK: {
+			const TalkPage *p = &talk_q[0];
+			int done = 0;
+			draw_hud();
+			if (p->opts) {
+				int n = talk_nopts(p->opts);
+				if (PRESSED(PAD_UP))   { talk_sel = (talk_sel + n - 1) % n; sfx(SFX_SELECT); }
+				if (PRESSED(PAD_DOWN)) { talk_sel = (talk_sel + 1) % n; sfx(SFX_SELECT); }
+				if (PRESSED(PAD_CROSS)) done = 1;
+			} else {
+				talk_shown += 2;
+				if (PRESSED(PAD_CROSS)) { if (talk_shown < p->len) talk_shown = p->len; else done = 1; }
+			}
+			draw_talk();
+			if (done) {
+				int owner = p->opts ? p->owner : -1, sel = talk_sel;
+				talk_n--;
+				memmove(talk_q, talk_q + 1, talk_n * sizeof(TalkPage));
+				talk_shown = 0; talk_sel = 0;
+				sfx(SFX_SELECT);
+				if (owner >= 0) script_call(owner, CB_CHOICE, sel);
+				if (!talk_n && state == ST_TALK) state = ST_PLAY;
+			}
+			break;
+		}
 
 		case ST_PAUSE: {
 			static const char *items[3] = { "RESUME", "RESTART STAGE", "QUIT TO TITLE" };
@@ -1950,7 +2056,7 @@ int main(void) {
 		}
 
 		/* fade in after loads / respawns */
-		if ((state == ST_PLAY || state == ST_TITLE) && fade > 0) fade = imax(0, fade - 16);
+		if ((state == ST_PLAY || state == ST_TITLE || state == ST_TALK) && fade > 0) fade = imax(0, fade - 16);
 
 		if (state != ST_TITLE) set_clear_color(scene->fog_on ? scene->fog : scene->bg);
 		if (state != ST_PAUSE) update_camera();

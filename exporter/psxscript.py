@@ -94,6 +94,9 @@ BUILTINS = {
     "play_anim":    (31, 1, (), (), "play_anim(obj): play the object's animation from the start"),
     "stop_anim":    (32, 1, (), (), "stop_anim(obj): pause the object's animation where it is"),
     "anim_playing": (33, 1, (), (), "anim_playing(obj): is its animation running (a 'once' clip stops at the end)"),
+    "say":          (34, 2, (0, 1), (), 'say("NAME", "text"): a dialogue box; the game waits, X shows the next page. Long text becomes more pages'),
+    "ask":          (35, 2, (0, 1), (), 'ask("Question?", "YES|NO"): a choice menu of 2-4 options; the answer calls _on_choice(i), 0 = the first'),
+    "talking":      (36, 0, (), (), "talking(): is a dialogue box or choice menu open"),
 }
 BUILTIN_DEFAULTS = {"message": {1: 180}}
 
@@ -102,7 +105,7 @@ CONSTANTS = {"ONE": 4096, "true": 1, "false": 0, "null": -1,
              "LEFT": 1 << 7, "L2": 1 << 8, "R2": 1 << 9, "L1": 1 << 10, "R1": 1 << 11,
              "TRIANGLE": 1 << 12, "CIRCLE": 1 << 13, "CROSS": 1 << 14, "SQUARE": 1 << 15}
 
-CALLBACKS = ["_ready", "_process", "_on_enter", "_on_exit", "_on_interact"]
+CALLBACKS = ["_ready", "_process", "_on_enter", "_on_exit", "_on_interact", "_on_choice"]
 KEYWORDS = {"var", "export", "func", "if", "elif", "else", "while", "for", "in", "range",
             "return", "pass", "break", "continue", "and", "or", "not", "self", "player"}
 MAX_LOCALS = 64
@@ -113,6 +116,27 @@ class ScriptError(Exception):
     def __init__(self, msg, line=0, col=0):
         super().__init__(msg)
         self.msg, self.line, self.col = msg, line, col
+
+
+def wrap_pages(text, width=36, lines=4):
+    """Dialogue pages: a blank line starts a new page, and a page longer than
+    4 lines continues on the next. Pages are joined with a form feed."""
+    pages = []
+    for para in str(text).replace("\r", "").split("\n\n"):
+        if not para.strip():
+            continue
+        ls = wrap_text(para, width, 10000).split("\n")
+        pages += ["\n".join(ls[k:k + lines]) for k in range(0, len(ls), lines)]
+    return "\f".join(pages[:32])
+
+
+DIALOGUE_NAME = 20      # longest speaker name shown
+
+
+def ask_options(text):
+    """'yes|no' -> 'YES|NO' (2 to 4 options of up to 28 characters), or None."""
+    opts = [o.strip().upper()[:28] for o in str(text).split("|")]
+    return "|".join(opts) if 2 <= len(opts) <= 4 and all(opts) else None
 
 
 def wrap_text(text, width=36, lines=4):
@@ -611,6 +635,8 @@ class Compiler:
                     raise ScriptError("two arguments have the same name", line, col)
                 for a in args:
                     self.check_name(a, line, col, "argument")
+                if name == "_on_choice" and len(args) != 1:
+                    raise ScriptError("_on_choice takes one argument: the option picked (0 = the first)", line, col)
                 if name in CALLBACKS and len(args) > 1:
                     raise ScriptError(f"{name} takes at most one argument (the other object)", line, col)
                 if name in ("_ready", "_process") and args:
@@ -907,7 +933,18 @@ class Compiler:
             if i in str_args:
                 if a[0] != "str":
                     raise ScriptError(f"{name}() needs text in quotes here", a[1], a[2])
-                text = wrap_text(a[3]) if name == "message" else a[3]
+                text = a[3]
+                if name == "message":
+                    text = wrap_text(text)
+                elif name == "say":
+                    text = wrap_pages(text) if i else text.upper().strip()[:DIALOGUE_NAME]
+                elif name == "ask":
+                    if i == 0:
+                        text = wrap_text(text, 36, 2)
+                    else:
+                        text = ask_options(text)
+                        if text is None:
+                            raise ScriptError('ask() needs 2 to 4 options split by |, e.g. "YES|NO"', a[1], a[2])
                 self.push(self.string(text))
             elif i in snd_args:
                 if a[0] == "name" and a[3] == "null":

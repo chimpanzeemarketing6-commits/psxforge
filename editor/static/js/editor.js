@@ -1,6 +1,6 @@
 // PSXForge editor - main UI.
 import { PS1Renderer, W, H, GEOM_SCREEN, NEAR_Z } from "./render.js";
-import { compileAnims, animSample, animKeys, ANIM_MODES, compileMesh, compileScene, sceneTree, MAX_DEPTH, compileTexture, toEngine, fromEngine, BEHAVIORS, B, A, FLAG_HIDDEN, ACTIONS, CAM_MODES, SFX_EVENTS, soundIndex } from "./compile.js";
+import { compileAnims, animSample, animKeys, ANIM_MODES, compileMesh, compileScene, sceneTree, MAX_DEPTH, compileTexture, toEngine, fromEngine, BEHAVIORS, B, A, FLAG_HIDDEN, ACTIONS, CAM_MODES, SFX_EVENTS, soundIndex, wrapPages } from "./compile.js";
 import { AudioPlayer, loadDefaultSounds, defaultSounds, resolveSounds, sfxIndices, soundBytes, importAudioFile, encodeCdAudio, songNotes, songLength, soundRoot, midiName, SPU_RAM, WAVES } from "./audio.js";
 import { parseMidi, midiToSong } from "./midi.js";
 import { PRIMITIVES, addCharacter, parseOBJ, demoProject, newEntity, newScene, defaultParams, proceduralTexture, makePlane, makeHero, makeFlag } from "./geometry.js";
@@ -51,7 +51,8 @@ const ACTION_HELP = {
   message: "Show a text box", enable: "Make an entity appear / work", disable: "Remove an entity (opens a gate…)",
   toggle: "Flip an entity on/off", teleport: "Move the player", scene: "Go to another scene", sound: "Play a sound",
   checkpoint: "Set the respawn point", score: "Add points", life: "Add lives", hurt: "Hurt the player",
-  clear: "Finish the stage", music: "Change the music",
+  clear: "Finish the stage", music: "Change the music", animate: "Play the target's animation",
+  dialogue: "A dialogue box: the game waits while the player reads, ✕ shows the next page. A blank line starts a new page; long text runs on to more pages.",
 };
 
 // ------------------------------------------------------------------ state --
@@ -1338,6 +1339,13 @@ function actionsEditor(e, sounds) {
     if (t === "message") row.append(
       el("textarea", { rows: 3, maxlength: 144, value: a.text || "", onchange: ev => mutate(() => a.text = ev.target.value) }, a.text || ""),
       field("Show frames", numIn(a.frames ?? 180, v => a.frames = Math.max(1, v), 30)));
+    if (t === "dialogue") {
+      const pages = wrapPages(a.text || "").split("\f").filter(Boolean).length;
+      row.append(field("Speaker", textIn(a.speaker || "", v => a.speaker = v.slice(0, 20))),
+        el("textarea", { rows: 5, maxlength: 2000, value: a.text || "", placeholder: "What they say. Leave a blank line for a new page.",
+          onchange: ev => mutate(() => a.text = ev.target.value) }, a.text || ""),
+        el("div", { class: "help" }, `${pages} page${pages === 1 ? "" : "s"}`));
+    }
     if (["enable", "disable", "toggle", "animate"].includes(t)) row.append(field("Target", selectIn([["", "(choose)"], ...names.map(n => [n, n])], a.target ?? "", v => a.target = v)));
     if (t === "teleport" || t === "checkpoint") row.append(field("Position", vecIn(a.pos || [0, 0, 0], v => a.pos = v, 16)),
       el("button", { onclick: () => mutate(() => { const pl = scene().entities.find(x => x.behavior === "player"); a.pos = (pl ? pl.pos : e.pos).slice(); }) }, "Use player start"));
@@ -2654,8 +2662,8 @@ function renderApiPanel() {
     ta.focus();
   };
   const sect = (title, items) => { p.append(el("div", { class: "sub" }, title)); items.forEach(x => p.append(x)); };
-  sect("Callbacks", ref.callbacks.map(c => el("div", { class: "api", title: "Insert", onclick: () => ins(`func ${c}(${c.startsWith("_on") ? "other" : ""}):\n    pass\n`) }, `func ${c}()`,
-    el("small", {}, { _ready: "once, when the stage starts", _process: "every frame", _on_enter: "player starts touching", _on_exit: "player stops touching", _on_interact: "player presses ✕ while touching" }[c] || ""))));
+  sect("Callbacks", ref.callbacks.map(c => el("div", { class: "api", title: "Insert", onclick: () => ins(`func ${c}(${c === "_on_choice" ? "i" : c.startsWith("_on") ? "other" : ""}):\n    pass\n`) }, `func ${c}()`,
+    el("small", {}, { _ready: "once, when the stage starts", _process: "every frame", _on_enter: "player starts touching", _on_exit: "player stops touching", _on_interact: "player presses ✕ while touching", _on_choice: "the answer to ask(): 0 = first option" }[c] || ""))));
   sect("Functions", Object.entries(ref.builtins).map(([n, doc]) => el("div", { class: "api", onclick: () => ins(n + "(") }, n, el("small", {}, doc))));
   sect("Object properties", Object.entries(ref.props).map(([n, rw]) => el("div", { class: "api", onclick: () => ins(n) }, n, el("small", {}, rw ? "read / write · self or obj." + n : "read only"))));
   sect("Game values", Object.entries(ref.globals).map(([n, rw]) => el("div", { class: "api", onclick: () => ins(n) }, n, el("small", {}, rw ? "read / write" : "read only"))));

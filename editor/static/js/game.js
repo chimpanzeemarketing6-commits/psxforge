@@ -23,7 +23,8 @@ export function usesCard(project) {
   return (project.scripts || []).some(sc => SAVE_CALL.test(sc.source || ""));
 }
 
-export const ST = { TITLE: 0, PLAY: 1, DEAD: 2, CLEAR: 3, WIN: 4, GAMEOVER: 5, PAUSE: 6 };
+export const ST = { TITLE: 0, PLAY: 1, DEAD: 2, CLEAR: 3, WIN: 4, GAMEOVER: 5, PAUSE: 6, TALK: 7 };
+const TALK_MAX = 16;
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
 const idiv = (a, b) => Math.trunc(a / b);
 const PAUSE_ITEMS = ["RESUME", "RESTART STAGE", "QUIT TO TITLE"];
@@ -94,6 +95,7 @@ export class Game {
     const sc = this.scene = this.scenes[idx];
     this.player = -1; this.collected = 0; this.toCollect = 0; this.keys = 0;
     this.msgText = null; this.msgTimer = 0;
+    this.talkQ = [];
     this.ents = sc.ents.map((d, i) => {
       if (d.behavior === B.PLAYER && this.player < 0) this.player = i;
       if (d.behavior === B.COLLECT) this.toCollect++;
@@ -288,7 +290,33 @@ export class Game {
         case A.CLEAR: this.clearStage(); break;
         case A.MUSIC: this.playMusic(a.a); break;
         case A.ANIMATE: this.animPlay(a.target, true); break;
+        case A.DIALOGUE:
+          if (a.b >= 0 && a.b < sc.strings.length) this.talkSay(a.a >= 0 && a.a < sc.strings.length ? sc.strings[a.a] : null, sc.strings[a.b]);
+          break;
       }
+    }
+  }
+
+  // ---- dialogue (engine.c talk_say / talk_ask / draw_talk)
+  talkSay(who, txt) {
+    if (txt == null) return;
+    for (const page of txt.split("\f")) if (page.length && this.talkQ.length < TALK_MAX) this.talkQ.push({ who, txt: page, opts: null, owner: -1 });
+  }
+  talkAsk(owner, q, opts) {
+    if (q == null || opts == null || this.talkQ.length >= TALK_MAX) return;
+    this.talkQ.push({ who: null, txt: q, opts, owner });
+  }
+  drawTalk() {
+    const p = this.talkQ[0];
+    this.hud.box = [152, 228];
+    if (p.opts) {
+      this.text(16, 158, p.txt);
+      p.opts.split("|").forEach((o, k) => this.text(24, 178 + k * 10, `${k === this.talkSel ? ">" : " "} ${o}`));
+    } else {
+      let y = 158;
+      if (p.who) { this.text(16, y, p.who); y += 12; }
+      this.text(16, y, p.txt.slice(0, imin(this.talkShown, p.txt.length)));
+      if (this.talkShown >= p.txt.length && ((this.frame >> 4) & 1)) this.text(296, 216, ">");
     }
   }
 
@@ -646,8 +674,33 @@ export class Game {
           this.load(s); this.snapCamera();
         }
         this.drawHud();
-        if (pressed("start") && this.state === ST.PLAY) { this.state = ST.PAUSE; this.pauseSel = 0; this.sfx(SFX.SELECT); }
+        if (this.talkQ.length && this.state === ST.PLAY) { this.state = ST.TALK; this.talkShown = 0; this.talkSel = 0; this.sfx(SFX.MESSAGE); }
+        else if (pressed("start") && this.state === ST.PLAY) { this.state = ST.PAUSE; this.pauseSel = 0; this.sfx(SFX.SELECT); }
         break;
+      case ST.TALK: {
+        const p = this.talkQ[0];
+        let done = false;
+        this.drawHud();
+        if (p.opts) {
+          const n = p.opts.split("|").length;
+          if (pressed("up")) { this.talkSel = (this.talkSel + n - 1) % n; this.sfx(SFX.SELECT); }
+          if (pressed("down")) { this.talkSel = (this.talkSel + 1) % n; this.sfx(SFX.SELECT); }
+          if (pressed("cross")) done = true;
+        } else {
+          this.talkShown += 2;
+          if (pressed("cross")) { if (this.talkShown < p.txt.length) this.talkShown = p.txt.length; else done = true; }
+        }
+        this.drawTalk();
+        if (done) {
+          const owner = p.opts ? p.owner : -1, sel = this.talkSel;
+          this.talkQ.shift();
+          this.talkShown = 0; this.talkSel = 0;
+          this.sfx(SFX.SELECT);
+          if (owner >= 0) scriptCall(this, owner, CB.CHOICE, sel);
+          if (!this.talkQ.length && this.state === ST.TALK) this.state = ST.PLAY;
+        }
+        break;
+      }
       case ST.PAUSE:
         this.drawHud();
         this.hud.box = [80, 160];
@@ -695,7 +748,7 @@ export class Game {
         if (pressed("start")) this.goTitle();
         break;
     }
-    if ((this.state === ST.PLAY || this.state === ST.TITLE) && this.fade > 0) this.fade = imax(0, this.fade - 16);
+    if ((this.state === ST.PLAY || this.state === ST.TITLE || this.state === ST.TALK) && this.fade > 0) this.fade = imax(0, this.fade - 16);
     if (this.state !== ST.PAUSE) this.updateCamera(inp);
     this.hud.fade = this.fade;
     this.prev = { ...inp };

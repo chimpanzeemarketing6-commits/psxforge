@@ -6,7 +6,7 @@ export const BEHAVIORS = ["static", "player", "spinner", "collect", "patrol", "g
   "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin", "part"];
 export const B = Object.fromEntries(BEHAVIORS.map((b, i) => [b.toUpperCase(), i]));
 export const ACTIONS = ["message", "enable", "disable", "toggle", "teleport", "scene", "sound",
-  "checkpoint", "score", "life", "hurt", "clear", "music", "animate"];
+  "checkpoint", "score", "life", "hurt", "clear", "music", "animate", "dialogue"];
 export const A = Object.fromEntries(ACTIONS.map((b, i) => [b.toUpperCase(), i]));
 export const SFX_EVENTS = ["jump", "coin", "gem", "hurt", "stomp", "spring", "key", "door",
   "checkpoint", "clear", "select", "message", "1up"];
@@ -182,6 +182,17 @@ export function compileEntity(e, meshes, actionRange = [0, 0], anims = []) {
   };
 }
 
+// psxscript.py wrap_pages(): dialogue pages split by a blank line or every 4 lines, joined by \f
+export const DIALOGUE_NAME = 20;
+export function wrapPages(text, width = 36, lines = 4) {
+  const pages = [];
+  for (const para of String(text).replace(/\r/g, "").split("\n\n")) {
+    if (!para.trim()) continue;
+    const ls = wrapText(para, width, 10000).split("\n");
+    for (let k = 0; k < ls.length; k += lines) pages.push(ls.slice(k, k + lines).join("\n"));
+  }
+  return pages.slice(0, 32).join("\f");
+}
 // Same word wrap as export.py: upper case, 36 columns, 4 lines.
 export function wrapText(text, width = 36, lines = 4) {
   const out = [];
@@ -215,6 +226,10 @@ function compileActions(e, names, sounds, nscenes, strings) {
     if (ty === "enable" || ty === "disable" || ty === "toggle" || ty === "animate") target = names.has(a.target) ? names.get(a.target) : -1;
     else if (ty === "message") { va = strings.length; strings.push(wrapText(a.text || "")); vb = clamp(Math.trunc(a.frames ?? 180), 0, 32767); }
     else if (ty === "teleport" || ty === "checkpoint") [va, vb, vc] = toEngine(a.pos || [0, 0, 0]).map(i16);
+    else if (ty === "dialogue") {
+      va = strings.length; strings.push(String(a.speaker || "").toUpperCase().trim().slice(0, DIALOGUE_NAME));
+      vb = strings.length; strings.push(wrapPages(a.text || ""));
+    }
     else if (ty === "scene") va = clamp(Math.trunc(a.scene ?? 0), 0, Math.max(0, nscenes - 1));
     else if (ty === "sound" || ty === "music") va = soundIndex(sounds, a.sound);
     else if (ty === "score" || ty === "life") va = i16(a.amount ?? (ty === "score" ? 100 : 1));
