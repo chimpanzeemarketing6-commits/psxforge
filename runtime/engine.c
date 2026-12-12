@@ -18,6 +18,7 @@
 #include <psxapi.h>
 #include <psxpad.h>
 #include <psxspu.h>
+#include <psxcd.h>
 #include <inline_c.h>
 #include <hwregs_c.h>
 #include "engine.h"
@@ -194,17 +195,90 @@ static void look_at(VECTOR *eye, VECTOR *at, MATRIX *m) {
 
 /* ---- Audio -------------------------------------------------------------- */
 
+/* ---- Data on the CD (GAME_DISC_DATA) ------------------------------------ */
+
+/* GAME.DAT is written by exporter/export.py with these exact layouts */
+_Static_assert(sizeof(SVECTOR) == 8, "GAME.DAT vertex layout");
+_Static_assert(sizeof(PFFace) == 22, "GAME.DAT face layout");
+
+static const PFMesh *mesh_tab;       /* pf_game.meshes, or pf_disc.meshes   */
+static int      disc_mode, disc_ok, disc_err, pack_loaded = -1;
+static uint32_t disc_lba0;           /* first sector of GAME.DAT             */
+
+/* Read whole sectors (blob-relative sector lba) into buf, with retries. */
+static int disc_read(uint32_t lba, uint32_t bytes, uint32_t *buf) {
+	if (!disc_ok) return 0;
+	int n = (bytes + 2047) >> 11;
+	for (int tries = 0; tries < 4; tries++) {
+		CdlLOC loc;
+		CdIntToPos(disc_lba0 + lba, &loc);
+		CdControl(CdlSetloc, &loc, 0);
+		if (CdRead(n, buf, CdlModeSpeed) && CdReadSync(0, 0) >= 0) return 1;
+	}
+	disc_err = 1;
+	return 0;
+}
+
+static void disc_init(void) {
+	disc_mode = (pf_game.flags & GAME_DISC_DATA) != 0;
+	if (!disc_mode) { mesh_tab = pf_game.meshes; return; }
+	CdInit();
+	CdlFILE f;
+	if (CdSearchFile(&f, "\\GAME.DAT")) { disc_lba0 = CdPosToInt(&f.pos); disc_ok = 1; }
+	else disc_err = 1;
+	for (int i = 0; i < pf_game.nmeshes; i++) {
+		pf_disc.meshes[i] = pf_game.meshes[i];
+		pf_disc.meshes[i].verts = 0;
+		pf_disc.meshes[i].faces = 0;
+	}
+	mesh_tab = pf_disc.meshes;
+}
+
+/* Load the meshes one scene uses into the heap (disc mode only). */
+static void load_pack(int idx) {
+	if (!disc_mode || pack_loaded == idx) return;
+	for (int i = 0; i < pf_game.nmeshes; i++) { pf_disc.meshes[i].verts = 0; pf_disc.meshes[i].faces = 0; }
+	pack_loaded = -1;
+	const PFBlob *b = &pf_disc.scenes[idx];
+	if (b->size > pf_disc.heap_size || !disc_read(b->lba, b->size, pf_disc.heap)) return;
+	const uint8_t *h = (const uint8_t *)pf_disc.heap;
+	uint32_t n = pf_disc.heap[0];
+	for (uint32_t k = 0; k < n; k++) {
+		const uint8_t *e = h + 4 + 12 * k;
+		int mi = e[0] | (e[1] << 8);
+		uint32_t voff = e[4] | (e[5] << 8) | (e[6] << 16) | ((uint32_t)e[7] << 24);
+		uint32_t foff = e[8] | (e[9] << 8) | (e[10] << 16) | ((uint32_t)e[11] << 24);
+		if (mi >= pf_game.nmeshes) continue;
+		pf_disc.meshes[mi].verts = (const SVECTOR *)(h + voff);
+		pf_disc.meshes[mi].faces = (const PFFace *)(h + foff);
+	}
+	pack_loaded = idx;
+}
+
 static void audio_init(void) {
-	SpuInit();
 	uint32_t addr = 0x1010;
 	for (int i = 0; i < pf_game.nsounds && i < MAX_SOUNDS; i++) {
 		const PFSound *s = &pf_game.sounds[i];
 		uint32_t size = (s->size + 63) & ~63;
 		if (addr + size > 0x7f000) { snd_addr[i] = 0; continue; } /* SPU RAM full */
 		SpuSetTransferMode(SPU_TRANSFER_BY_DMA);
-		SpuSetTransferStartAddr(addr);
-		SpuWrite(s->data, size);
-		SpuIsTransferCompleted(SPU_TRANSFER_WAIT);
+		if (disc_mode) {
+			/* stream the sound through the heap, a heap-full of sectors at a time */
+			const PFBlob *b = &pf_disc.sounds[i];
+			uint32_t chunk = pf_disc.heap_size, off;
+			for (off = 0; off < size; off += chunk) {
+				uint32_t len = imin(chunk, size - off);
+				if (!disc_read(b->lba + (off >> 11), imin(len, b->size - off), pf_disc.heap)) break;
+				SpuSetTransferStartAddr(addr + off);
+				SpuWrite(pf_disc.heap, len);
+				SpuIsTransferCompleted(SPU_TRANSFER_WAIT);
+			}
+			if (off < size) { snd_addr[i] = 0; continue; }
+		} else {
+			SpuSetTransferStartAddr(addr);
+			SpuWrite(s->data, size);
+			SpuIsTransferCompleted(SPU_TRANSFER_WAIT);
+		}
 		snd_addr[i] = addr;
 		addr += size;
 	}
@@ -338,13 +412,22 @@ static void upload_textures(void) {
 	const PFGame *g = &pf_game;
 	for (int i = 0; i < g->ntextures && i < MAX_TEXTURES; i++) {
 		const PFTexture *t = &g->textures[i];
+		const uint32_t *pixels = t->pixels;
+		const uint16_t *clut = t->clut;
+		if (disc_mode) {
+			/* blob: packed pixels, then the CLUT */
+			const PFBlob *b = &pf_disc.textures[i];
+			if (b->size > pf_disc.heap_size || !disc_read(b->lba, b->size, pf_disc.heap)) continue;
+			pixels = pf_disc.heap;
+			clut = (const uint16_t *)(pf_disc.heap + (t->w * t->h + 7) / 8);
+		}
 		/* One 4bpp texture page per texture: x = 640 + 64*(i%5), y = 256*(i/5) */
 		int vx = 640 + 64 * (i % 5);
 		int vy = 256 * (i / 5);
 		RECT r = { vx, vy, t->w / 4, t->h };
-		LoadImage(&r, t->pixels);
+		LoadImage(&r, pixels);
 		RECT c = { 0, 480 + i, 16, 1 };
-		LoadImage(&c, (const uint32_t *)t->clut);
+		LoadImage(&c, (const uint32_t *)clut);
 		DrawSync(0);
 		tex_tpage[i] = getTPage(0, 0, vx, vy);
 		tex_clut[i]  = getClut(0, 480 + i);
@@ -629,7 +712,8 @@ static void draw_scene(void) {
 		if (e->hidden) continue;
 
 		int dist = iabs(e->x - cam_eye.vx) + iabs(e->y - cam_eye.vy) + iabs(e->z - cam_eye.vz);
-		const PFMesh *m = &g->meshes[d->mesh];
+		const PFMesh *m = &mesh_tab[d->mesh];
+		if (!m->verts) continue;            /* disc mode: not loaded */
 		int r = (m->radius * d->scale) >> 12;
 		if (dist - r > scene->draw_dist) continue;
 
@@ -682,6 +766,7 @@ static void scene_load(int idx) {
 	if (idx < 0 || idx >= g->nscenes) idx = 0;
 	scene_idx = idx;
 	scene = &g->scenes[idx];
+	load_pack(idx);
 	player = -1;
 	collected = to_collect = 0;
 	keys = 0;
@@ -1441,6 +1526,8 @@ static void draw_hud(void) {
 int main(void) {
 	video_init();
 	input_init();
+	SpuInit();          /* before CdInit(), as in the PSn00bSDK examples */
+	disc_init();
 	audio_init();
 	upload_textures();
 
@@ -1461,6 +1548,7 @@ int main(void) {
 			text_c(72, pf_game.title);
 			text_c(96, pf_game.subtitle);
 			if ((frame >> 5) & 1) text_c(160, "PRESS START");
+			if (disc_err) text_c(200, "CD READ ERROR: GAME.DAT");
 			if (PRESSED(PAD_START) || PRESSED(PAD_CROSS)) { sfx(SFX_SELECT); start_game(); }
 			break;
 

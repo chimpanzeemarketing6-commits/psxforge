@@ -200,8 +200,31 @@ typedef struct {
 } PFGame;
 
 #define GAME_PERF_METER 0x01   /* show CPU / script load in the corner */
+#define GAME_DISC_DATA  0x02   /* textures, sounds and meshes live in GAME.DAT */
+
+/* ---- Data on the CD (GAME_DISC_DATA) ----------------------------------- *
+ * GAME.DAT holds raw arrays only (no pointers), each starting on a 2048-byte
+ * sector: texture pixels + CLUT, SPU ADPCM data, and one mesh pack per scene.
+ * Mesh pack: uint32 count, then count x { uint16 mesh, uint16 pad,
+ * uint32 verts offset, uint32 faces offset }, offsets from the pack start.
+ * In disc mode the PFTexture/PFSound/PFMesh data pointers above are null.  */
+
+typedef struct {
+	uint32_t lba;               /* first sector, from the start of GAME.DAT */
+	uint32_t size;              /* bytes                                    */
+} PFBlob;
+
+typedef struct {
+	const PFBlob *textures;     /* one per texture                          */
+	const PFBlob *sounds;       /* one per sound                            */
+	const PFBlob *scenes;       /* one mesh pack per scene                  */
+	uint32_t     *heap;         /* load buffer (whole sectors)              */
+	uint32_t      heap_size;    /* bytes, a multiple of 2048                */
+	PFMesh       *meshes;       /* RAM copy of pf_game.meshes, nmeshes long */
+} PFDisc;
 
 /* Provided by generated scene_data.c */
 extern const PFGame pf_game;
+extern const PFDisc pf_disc;
 
 #endif

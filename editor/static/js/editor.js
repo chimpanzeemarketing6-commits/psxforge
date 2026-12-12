@@ -1029,6 +1029,8 @@ function renderInspector() {
       field("Title music", selectIn(sOpts, p.titleMusic ?? "", v => p.titleMusic = v)),
       field("Perf meter", checkIn(p.perfMeter, v => { if (v) p.perfMeter = true; else delete p.perfMeter; })),
       el("div", { class: "help" }, "Shows CPU and GPU load and script cost in the corner of the built game, measured on the console. Turn it off before release."),
+      field("Load data from CD", checkIn(p.discData, v => { if (v) p.discData = true; else delete p.discData; })),
+      el("div", { class: "help" }, "Puts textures, sounds and level meshes in GAME.DAT on the disc instead of inside the program. Textures and sounds stream into video and sound memory at boot, and each level's meshes load when the level starts, so a big game leaves much more of the PS1's 2 MB free. Turn it on when the game outgrows memory."),
       sfxTable,
       el("div", { class: "help" }, "Scenes play in order. Reaching the goal of the last scene wins the game. ",
         "The built disc boots to a title screen; press START."),

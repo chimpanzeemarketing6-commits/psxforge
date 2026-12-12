@@ -7,7 +7,7 @@ SDK="$1"; SRC="$2"; OUT="$3"; CC="${4:-cc}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 INC="$SDK/include/libpsn00b"
 TMP="$(mktemp -d)"
-for h in psxgpu psxgte psxpad psxspu; do ln -s "$INC/$h.h" "$TMP/$h.h"; done
+for h in psxgpu psxgte psxpad psxspu psxcd; do ln -s "$INC/$h.h" "$TMP/$h.h"; done
 cp "$HERE/inline_c.h" "$HERE/psxapi.h" "$TMP/"
 # hardware registers -> a fake memory block
 sed -e 's|#define _ADDR8(addr).*|extern uint8_t hw_fake[]; \n#define _ADDR8(addr) ((volatile uint8_t *) (hw_fake + ((addr) \& 0xfffc)))|' \
@@ -16,5 +16,6 @@ sed -e 's|#define _ADDR8(addr).*|extern uint8_t hw_fake[]; \n#define _ADDR8(addr
     "$INC/hwregs_c.h" > "$TMP/hwregs_c.h"
 EXTRA=""
 case "$CC" in *mipsel*) EXTRA="-static -march=r3000 -mfp32 -mno-abicalls -fno-pic -mno-check-zero-division -fno-stack-protector";; esac
-$CC -O2 -w -I"$TMP" -I"$SRC" -I"$HERE/../../runtime" $EXTRA -o "$OUT" "$HERE/host_main.c" "$SRC/scene_data.c"
+GAMEDAT="$(cd "$SRC" && pwd)/GAME.DAT"
+$CC -O2 -w -I"$TMP" -I"$SRC" -I"$HERE/../../runtime" $EXTRA -DHOST_GAMEDAT="\"$GAMEDAT\"" -o "$OUT" "$HERE/host_main.c" "$SRC/scene_data.c"
 rm -rf "$TMP"
