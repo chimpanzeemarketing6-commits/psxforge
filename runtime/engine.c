@@ -1,0 +1,1502 @@
+/*
+ * PSXForge runtime engine for the Sony PlayStation (PSn00bSDK).
+ *
+ * Renders the scenes exported by the PSXForge editor with the GTE, plays
+ * SPU sound effects and music, and runs the game: player controller,
+ * enemies, pickups, keys/doors, springs, checkpoints, moving and falling
+ * platforms, event triggers, pause menu, fades and HUD.
+ *
+ * editor/static/js/game.js is a line-by-line port of the game logic in
+ * this file; keep the two in sync.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <psxgpu.h>
+#include <psxgte.h>
+#include <psxapi.h>
+#include <psxpad.h>
+#include <psxspu.h>
+#include <inline_c.h>
+#include "engine.h"
+
+/* ---- Configuration ------------------------------------------------------ */
+
+#define SCREEN_W    320
+#define SCREEN_H    240
+#define OT_LEN      2048
+#define OT_SHIFT    2
+#define PACKET_LEN  (96 * 1024)
+#define NEAR_Z      24
+#define GEOM_SCREEN 180
+
+#define MAX_ENTS     256
+#define MAX_TEXTURES 10
+#define MAX_SOUNDS   64
+#define MUSIC_VOICE  23
+#define SFX_VOICES   22
+
+#define FP           8      /* player fixed point fraction bits */
+#define COYOTE       6      /* frames you can still jump after walking off */
+#define JUMP_BUFFER  6      /* frames a jump press is remembered            */
+
+typedef struct {
+	DISPENV  disp;
+	DRAWENV  draw;
+	uint32_t ot[OT_LEN];
+	uint8_t  pkt[PACKET_LEN];
+} DB;
+
+static DB       db[2];
+static int      db_active;
+static uint8_t *nextpri;
+static uint8_t *pkt_end;
+
+static uint16_t tex_tpage[MAX_TEXTURES];
+static uint16_t tex_clut[MAX_TEXTURES];
+
+static uint8_t  pad_buff[2][34];
+static uint16_t pad_now, pad_prev;
+static int      stick_x, stick_y;
+
+/* ---- Game state --------------------------------------------------------- */
+
+enum { ST_TITLE, ST_PLAY, ST_DEAD, ST_CLEAR, ST_WIN, ST_GAMEOVER, ST_PAUSE };
+
+typedef struct {
+	int32_t x, y, z;        /* current world position                  */
+	int32_t dx, dy, dz;     /* movement this frame (for carrying)       */
+	int16_t rx, ry, rz;
+	int32_t t;              /* behaviour timer / phase                  */
+	int32_t vy;             /* falling platforms                        */
+	uint8_t active;
+	uint8_t mode;           /* behaviour sub-state                      */
+	uint8_t inside;         /* trigger: player was inside last frame    */
+	uint8_t hidden;         /* not drawn (script 'visible = false')      */
+	uint8_t sinside;        /* script: player touching it last frame     */
+	uint8_t noscript;       /* script stopped after a runtime error      */
+	int32_t x0, y0, z0;     /* home position (behaviours move around it) */
+	int32_t ox, oy, oz;     /* position at the start of the frame        */
+	int16_t pry;            /* scene tree: parent yaw last applied       */
+} EntState;
+
+static EntState ents[MAX_ENTS];
+static const PFScene *scene;
+static int scene_idx;
+static int state, state_timer, pause_sel;
+static int lives, collected, to_collect, coins, score, keys;
+static int frame, fade, time_left;
+static const char *msg_text;
+static int msg_timer;
+static int pending_scene = -1;
+
+/* Player */
+static int     player = -1;
+static int32_t px, py, pz, pvx, pvy, pvz;
+static int     grounded, ground_ent, air_time, jump_buf, jump_cut;
+static int16_t pface;
+static int32_t spawn_x, spawn_y, spawn_z;
+
+/* Camera */
+static int32_t cam_yaw;
+static VECTOR  cam_eye, cam_at;
+static MATRIX  view;
+
+/* Audio */
+static uint32_t snd_addr[MAX_SOUNDS];
+static int      next_voice, music_playing = -2;
+
+/* HUD text queued during the frame, drawn on top at the end */
+#define MAX_TEXT 12
+static char hud_buf[MAX_TEXT][160];
+static int  hud_x[MAX_TEXT], hud_y[MAX_TEXT], hud_n;
+static int  hud_box_y0, hud_box_y1;   /* dark box behind messages, 0 = none */
+
+/* Scripts */
+#define MAX_SCRIPT_VARS 4096
+#define VM_STACK        160
+#define VM_FRAMES       16
+#define VM_BUDGET       20000   /* instructions per callback before it is stopped */
+static int32_t  script_vars[MAX_SCRIPT_VARS];
+static uint32_t rng_state = 12345;
+static int32_t script_call(int ent, int cb, int32_t arg);
+
+/* ---- Small helpers ------------------------------------------------------ */
+
+static inline int iabs(int v) { return v < 0 ? -v : v; }
+static inline int imin(int a, int b) { return a < b ? a : b; }
+static inline int imax(int a, int b) { return a > b ? a : b; }
+
+/* atan2 returning PS1 angle units (4096 = 360 deg) such that
+   isin(a) ~ y/len and icos(a) ~ x/len. */
+static int iatan2(int y, int x) {
+	if (x == 0 && y == 0) return 0;
+	int ax = iabs(x), ay = iabs(y), a;
+	if (ax >= ay) {
+		int r = (ay << 12) / ax;
+		a = (512 * r + ((178 * r) >> 12) * (4096 - r)) >> 12;
+	} else {
+		int r = (ax << 12) / ay;
+		a = 1024 - ((512 * r + ((178 * r) >> 12) * (4096 - r)) >> 12);
+	}
+	if (x < 0) a = 2048 - a;
+	if (y < 0) a = -a;
+	return a & 4095;
+}
+
+static void text(int x, int y, const char *fmt, ...) {
+	if (hud_n >= MAX_TEXT) return;
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(hud_buf[hud_n], sizeof(hud_buf[0]), fmt, ap);
+	va_end(ap);
+	hud_x[hud_n] = x; hud_y[hud_n] = y; hud_n++;
+}
+/* Centred single line */
+static void text_c(int y, const char *s) { text((SCREEN_W - (int)strlen(s) * 8) / 2, y, "%s", s); }
+
+static void cross_s(SVECTOR *a, SVECTOR *b, VECTOR *o) {
+	o->vx = ((a->vy * b->vz) - (a->vz * b->vy)) >> 12;
+	o->vy = ((a->vz * b->vx) - (a->vx * b->vz)) >> 12;
+	o->vz = ((a->vx * b->vy) - (a->vy * b->vx)) >> 12;
+}
+
+static void look_at(VECTOR *eye, VECTOR *at, MATRIX *m) {
+	VECTOR  t, pos, vec;
+	SVECTOR zaxis, xaxis, yaxis, up = { 0, -ONE, 0 };
+
+	setVector(&t, at->vx - eye->vx, at->vy - eye->vy, at->vz - eye->vz);
+	while (iabs(t.vx) > 16000 || iabs(t.vy) > 16000 || iabs(t.vz) > 16000) {
+		t.vx >>= 1; t.vy >>= 1; t.vz >>= 1;
+	}
+	/* looking straight down: nudge so the cross product stays valid */
+	if (t.vx == 0 && t.vz == 0) t.vz = 1;
+	VectorNormalS(&t, &zaxis);
+	cross_s(&zaxis, &up, &t);
+	VectorNormalS(&t, &xaxis);
+	cross_s(&zaxis, &xaxis, &t);
+	VectorNormalS(&t, &yaxis);
+
+	m->m[0][0] = xaxis.vx; m->m[1][0] = yaxis.vx; m->m[2][0] = zaxis.vx;
+	m->m[0][1] = xaxis.vy; m->m[1][1] = yaxis.vy; m->m[2][1] = zaxis.vy;
+	m->m[0][2] = xaxis.vz; m->m[1][2] = yaxis.vz; m->m[2][2] = zaxis.vz;
+
+	pos.vx = -eye->vx; pos.vy = -eye->vy; pos.vz = -eye->vz;
+	ApplyMatrixLV(m, &pos, &vec);
+	TransMatrix(m, &vec);
+}
+
+/* ---- Audio -------------------------------------------------------------- */
+
+static void audio_init(void) {
+	SpuInit();
+	uint32_t addr = 0x1010;
+	for (int i = 0; i < pf_game.nsounds && i < MAX_SOUNDS; i++) {
+		const PFSound *s = &pf_game.sounds[i];
+		uint32_t size = (s->size + 63) & ~63;
+		if (addr + size > 0x7f000) { snd_addr[i] = 0; continue; } /* SPU RAM full */
+		SpuSetTransferMode(SPU_TRANSFER_BY_DMA);
+		SpuSetTransferStartAddr(addr);
+		SpuWrite(s->data, size);
+		SpuIsTransferCompleted(SPU_TRANSFER_WAIT);
+		snd_addr[i] = addr;
+		addr += size;
+	}
+}
+
+static void voice_play(int ch, int idx) {
+	const PFSound *s = &pf_game.sounds[idx];
+	int vol = (0x3fff * s->volume) / 127;
+	SpuSetKey(0, 1 << ch);
+	SPU_CH_FREQ(ch)  = getSPUSampleRate(s->rate);
+	SPU_CH_ADDR(ch)  = getSPUAddr(snd_addr[idx]);
+	SPU_CH_VOL_L(ch) = vol;
+	SPU_CH_VOL_R(ch) = vol;
+	SPU_CH_ADSR1(ch) = 0x00ff;
+	SPU_CH_ADSR2(ch) = 0x0000;
+	SpuSetKey(1, 1 << ch);
+}
+
+static void play_sound(int idx) {
+	if (idx < 0 || idx >= pf_game.nsounds || idx >= MAX_SOUNDS || !snd_addr[idx]) return;
+	voice_play(next_voice, idx);
+	next_voice = (next_voice + 1) % SFX_VOICES;
+}
+
+static void sfx(int ev) { play_sound(pf_game.sfx[ev]); }
+
+static void play_music(int idx) {
+	if (idx == music_playing) return;
+	music_playing = idx;
+	SpuSetKey(0, 1 << MUSIC_VOICE);
+	if (idx < 0 || idx >= pf_game.nsounds || idx >= MAX_SOUNDS || !snd_addr[idx]) return;
+	voice_play(MUSIC_VOICE, idx);
+}
+
+/* ---- Video -------------------------------------------------------------- */
+
+static void video_init(void) {
+	ResetGraph(0);
+
+	SetDefDispEnv(&db[0].disp, 0, 0, SCREEN_W, SCREEN_H);
+	SetDefDrawEnv(&db[0].draw, SCREEN_W, 0, SCREEN_W, SCREEN_H);
+	SetDefDispEnv(&db[1].disp, SCREEN_W, 0, SCREEN_W, SCREEN_H);
+	SetDefDrawEnv(&db[1].draw, 0, 0, SCREEN_W, SCREEN_H);
+	for (int i = 0; i < 2; i++) {
+		db[i].draw.isbg = 1;
+		db[i].draw.dtd  = 1;
+		setRGB0(&db[i].draw, 0, 0, 0);
+	}
+	PutDrawEnv(&db[0].draw);
+	ClearOTagR(db[0].ot, OT_LEN);
+	ClearOTagR(db[1].ot, OT_LEN);
+	db_active = 0;
+	nextpri = db[0].pkt;
+	pkt_end = db[0].pkt + PACKET_LEN - 64;
+
+	InitGeom();
+	gte_SetGeomOffset(SCREEN_W / 2, SCREEN_H / 2);
+	gte_SetGeomScreen(GEOM_SCREEN);
+
+	FntLoad(960, 0);   /* debug font in VRAM; drawn with FntSort() */
+	SetDispMask(1);
+}
+
+static void set_clear_color(const uint8_t *c) {
+	setRGB0(&db[0].draw, c[0], c[1], c[2]);
+	setRGB0(&db[1].draw, c[0], c[1], c[2]);
+}
+
+/* Set the semi-transparency mode for following untextured primitives.
+   abr: 0 = 50/50, 1 = add, 2 = subtract, 3 = add 25% */
+static void sort_tpage(uint32_t *ot, int abr) {
+	DR_TPAGE *t = (DR_TPAGE *)nextpri;
+	setDrawTPage(t, 0, 1, getTPage(0, abr, 0, 0));
+	addPrim(ot, t);
+	nextpri += sizeof(DR_TPAGE);
+}
+
+/* Full-width darkening (subtractive) rectangle */
+static void sort_dark_tile(uint32_t *ot, int y, int h, int amount) {
+	TILE *t = (TILE *)nextpri;
+	setTile(t);
+	setSemiTrans(t, 1);
+	setXY0(t, 0, y);
+	setWH(t, SCREEN_W, h);
+	setRGB0(t, amount, amount, amount);
+	addPrim(ot, t);
+	nextpri += sizeof(TILE);
+}
+
+/* Overlays live in ot[0] (drawn last). Within one slot the last primitive
+   added is drawn first, so add in reverse drawing order. */
+static void draw_overlay(void) {
+	uint32_t *ot = db[db_active].ot;
+	if (fade > 0) {
+		sort_tpage(ot, 0);
+		sort_dark_tile(ot, 0, SCREEN_H, imin(fade, 255));
+		sort_tpage(ot, 2);
+	}
+	for (int i = 0; i < hud_n; i++)
+		nextpri = FntSort(ot, nextpri, hud_x[i], hud_y[i], hud_buf[i]);
+	if (hud_box_y1 > hud_box_y0) {
+		sort_tpage(ot, 0);
+		sort_dark_tile(ot, hud_box_y0, hud_box_y1 - hud_box_y0, 140);
+		sort_tpage(ot, 2);
+	}
+	hud_n = 0;
+	hud_box_y0 = hud_box_y1 = 0;
+}
+
+static void video_flip(void) {
+	DrawSync(0);
+	VSync(0);
+	PutDispEnv(&db[db_active].disp);
+	DrawOTag(db[db_active].ot + OT_LEN - 1);
+
+	db_active ^= 1;
+	nextpri = db[db_active].pkt;
+	pkt_end = db[db_active].pkt + PACKET_LEN - 1024;
+	ClearOTagR(db[db_active].ot, OT_LEN);
+	PutDrawEnv(&db[db_active].draw);
+}
+
+static void upload_textures(void) {
+	const PFGame *g = &pf_game;
+	for (int i = 0; i < g->ntextures && i < MAX_TEXTURES; i++) {
+		const PFTexture *t = &g->textures[i];
+		/* One 4bpp texture page per texture: x = 640 + 64*(i%5), y = 256*(i/5) */
+		int vx = 640 + 64 * (i % 5);
+		int vy = 256 * (i / 5);
+		RECT r = { vx, vy, t->w / 4, t->h };
+		LoadImage(&r, t->pixels);
+		RECT c = { 0, 480 + i, 16, 1 };
+		LoadImage(&c, (const uint32_t *)t->clut);
+		DrawSync(0);
+		tex_tpage[i] = getTPage(0, 0, vx, vy);
+		tex_clut[i]  = getClut(0, 480 + i);
+	}
+}
+
+/* ---- Input -------------------------------------------------------------- */
+
+static void input_init(void) {
+	InitPAD(pad_buff[0], 34, pad_buff[1], 34);
+	StartPAD();
+	ChangeClearPAD(0);
+}
+
+static void input_poll(void) {
+	PADTYPE *pad = (PADTYPE *)pad_buff[0];
+	pad_prev = pad_now;
+	pad_now = 0;
+	stick_x = stick_y = 0;
+	if (pad->stat != 0) return;
+	if (pad->type == PAD_ID_DIGITAL || pad->type == PAD_ID_ANALOG_STICK ||
+	    pad->type == PAD_ID_ANALOG) {
+		pad_now = ~pad->btn;
+		if (pad->type != PAD_ID_DIGITAL) {
+			int ax = (int)pad->ls_x - 128, ay = (int)pad->ls_y - 128;
+			if (iabs(ax) > 40) stick_x = ax;
+			if (iabs(ay) > 40) stick_y = ay;
+		}
+	}
+}
+
+#define HELD(b)    (pad_now & (b))
+#define PRESSED(b) ((pad_now & (b)) && !(pad_prev & (b)))
+
+/* ---- Rendering ---------------------------------------------------------- */
+
+/* Blend a colour toward the fog colour by depth z. */
+static inline void apply_fog(uint8_t *c, int z, int textured) {
+	if (!scene->fog_on || z <= scene->fog_near) return;
+	int t = ((z - scene->fog_near) << 8) / imax(1, scene->fog_far - scene->fog_near);
+	if (t > 256) t = 256;
+	for (int k = 0; k < 3; k++) {
+		int target = textured ? (scene->fog[k] * 128) / 255 : scene->fog[k];
+		c[k] = c[k] + (((target - c[k]) * t) >> 8);
+	}
+}
+
+static void draw_mesh(const PFMesh *m, EntState *e, int16_t scale) {
+	MATRIX  omtx, lmtx, light_mtx;
+	SVECTOR rot = { e->rx, e->ry, e->rz };
+	VECTOR  pos = { e->x, e->y, e->z };
+	const int textured = m->texture >= 0 && m->texture < MAX_TEXTURES;
+
+	memset(&light_mtx, 0, sizeof(light_mtx));
+	light_mtx.m[0][0] = scene->light[0];
+	light_mtx.m[0][1] = scene->light[1];
+	light_mtx.m[0][2] = scene->light[2];
+
+	RotMatrix(&rot, &omtx);
+	TransMatrix(&omtx, &pos);
+	MulMatrix0(&light_mtx, &omtx, &lmtx);
+	gte_SetLightMatrix(&lmtx);
+
+	if (scale != ONE) {
+		VECTOR s = { scale, scale, scale };
+		ScaleMatrix(&omtx, &s);
+	}
+	CompMatrixLV(&view, &omtx, &omtx);
+	gte_SetRotMatrix(&omtx);
+	gte_SetTransMatrix(&omtx);
+
+	uint32_t *ot = db[db_active].ot;
+	for (int i = 0; i < m->nfaces; i++) {
+		const PFFace *f = &m->faces[i];
+		int nclip, otz, z0, z1, z2;
+
+		if (nextpri >= pkt_end) return;
+
+		gte_ldv3(&m->verts[f->v[0]], &m->verts[f->v[1]], &m->verts[f->v[2]]);
+		gte_rtpt();
+		gte_nclip();
+		gte_stopz(&nclip);
+		/* front faces (CCW in the editor) give a negative NCLIP */
+		if (nclip >= 0 && !(f->flags & FACE_DOUBLE)) continue;
+
+		gte_stsz3(&z0, &z1, &z2);
+		if (z0 < NEAR_Z || z1 < NEAR_Z || z2 < NEAR_Z) continue;
+
+		int depth = (z0 + z1 + z2) / 3;
+		if (scene->fog_on && depth >= scene->fog_far) continue; /* fully fogged */
+		gte_avsz3();
+		gte_stotz(&otz);
+		otz >>= OT_SHIFT;
+		if (otz <= 0 || otz >= OT_LEN) continue;
+		if (f->flags & FACE_FLOOR) otz = OT_LEN - 1;
+
+		uint8_t *rgb;
+		if (textured) {
+			POLY_FT3 *p = (POLY_FT3 *)nextpri;
+			setPolyFT3(p);
+			gte_stsxy3(&p->x0, &p->x1, &p->x2);
+			if (iabs(p->x0) > 1000 || iabs(p->x1) > 1000 || iabs(p->x2) > 1000 ||
+			    iabs(p->y0) > 900  || iabs(p->y1) > 900  || iabs(p->y2) > 900) continue;
+			setRGB0(p, f->r, f->g, f->b);
+			if (!(f->flags & FACE_UNLIT)) {
+				SVECTOR n = { f->nx, f->ny, f->nz };
+				gte_ldrgb(&p->r0);
+				gte_ldv0(&n);
+				gte_nccs();
+				gte_strgb(&p->r0);
+			}
+			rgb = &p->r0;
+			setUV3(p, f->uv[0], f->uv[1], f->uv[2], f->uv[3], f->uv[4], f->uv[5]);
+			p->tpage = tex_tpage[m->texture];
+			p->clut  = tex_clut[m->texture];
+			if (f->flags & FACE_SEMI) setSemiTrans(p, 1);
+			addPrim(ot + otz, p);
+			nextpri += sizeof(POLY_FT3);
+		} else {
+			POLY_F3 *p = (POLY_F3 *)nextpri;
+			setPolyF3(p);
+			gte_stsxy3(&p->x0, &p->x1, &p->x2);
+			if (iabs(p->x0) > 1000 || iabs(p->x1) > 1000 || iabs(p->x2) > 1000 ||
+			    iabs(p->y0) > 900  || iabs(p->y1) > 900  || iabs(p->y2) > 900) continue;
+			setRGB0(p, f->r, f->g, f->b);
+			if (!(f->flags & FACE_UNLIT)) {
+				SVECTOR n = { f->nx, f->ny, f->nz };
+				gte_ldrgb(&p->r0);
+				gte_ldv0(&n);
+				gte_nccs();
+				gte_strgb(&p->r0);
+			}
+			rgb = &p->r0;
+			if (f->flags & FACE_SEMI) setSemiTrans(p, 1);
+			addPrim(ot + otz, p);
+			nextpri += sizeof(POLY_F3);
+		}
+		apply_fog(rgb, depth, textured);
+	}
+}
+
+/* ---- Collision ---------------------------------------------------------- */
+
+typedef struct { int32_t x0, y0, z0, x1, y1, z1; } Box;
+
+static void ent_box(int i, Box *b) {
+	const PFEntityDef *d = &scene->ents[i];
+	const EntState *e = &ents[i];
+	b->x0 = e->x + d->bx - d->hx; b->x1 = e->x + d->bx + d->hx;
+	b->y0 = e->y + d->by - d->hy; b->y1 = e->y + d->by + d->hy;
+	b->z0 = e->z + d->bz - d->hz; b->z1 = e->z + d->bz + d->hz;
+}
+
+static void player_box(Box *b) {
+	const PFEntityDef *d = &scene->ents[player];
+	int32_t x = px >> FP, y = py >> FP, z = pz >> FP;
+	b->x0 = x + d->bx - d->hx; b->x1 = x + d->bx + d->hx;
+	b->y0 = y + d->by - d->hy; b->y1 = y + d->by + d->hy;
+	b->z0 = z + d->bz - d->hz; b->z1 = z + d->bz + d->hz;
+}
+
+static inline int overlap(const Box *a, const Box *b) {
+	return a->x0 < b->x1 && a->x1 > b->x0 &&
+	       a->y0 < b->y1 && a->y1 > b->y0 &&
+	       a->z0 < b->z1 && a->z1 > b->z0;
+}
+
+static int is_solid(int i) {
+	const PFEntityDef *d = &scene->ents[i];
+	if (!ents[i].active || i == player) return 0;
+	switch (d->behavior) {
+	case BEH_MOVER: case BEH_DOOR: case BEH_SPRING: case BEH_FALLING: return 1;
+	default: return d->flags & FLAG_SOLID;
+	}
+}
+
+/* Move the player along one axis and push out of solid boxes. */
+static void move_axis(int axis, int32_t delta) {
+	const PFEntityDef *d = &scene->ents[player];
+	int32_t *p = axis == 0 ? &px : axis == 1 ? &py : &pz;
+	*p += delta;
+	Box pb, eb;
+	for (int i = 0; i < scene->nents; i++) {
+		if (!is_solid(i)) continue;
+		player_box(&pb);
+		ent_box(i, &eb);
+		if (!overlap(&pb, &eb)) continue;
+		int32_t off = axis == 0 ? d->bx : axis == 1 ? d->by : d->bz;
+		int32_t h   = axis == 0 ? d->hx : axis == 1 ? d->hy : d->hz;
+		int32_t lo  = axis == 0 ? eb.x0 : axis == 1 ? eb.y0 : eb.z0;
+		int32_t hi  = axis == 0 ? eb.x1 : axis == 1 ? eb.y1 : eb.z1;
+		if (delta > 0) {
+			*p = (lo - off - h) << FP;
+			if (axis == 1) { grounded = 1; ground_ent = i; pvy = 0; }
+		} else if (delta < 0) {
+			*p = (hi - off + h) << FP;
+			if (axis == 1) pvy = 0;
+		}
+	}
+}
+
+/* Standing check: is there a solid box 1 unit below the player's feet? */
+static void ground_probe(void) {
+	Box pb, eb;
+	player_box(&pb);
+	pb.y0 += 1; pb.y1 += 1;
+	for (int i = 0; i < scene->nents; i++) {
+		if (!is_solid(i)) continue;
+		ent_box(i, &eb);
+		if (overlap(&pb, &eb)) { grounded = 1; ground_ent = i; return; }
+	}
+}
+
+/* Highest solid surface below a point within a footprint; returns 1 if found */
+static int surface_below(int32_t x, int32_t y, int32_t z, int32_t r, int skip, int32_t *top) {
+	int found = 0;
+	Box eb;
+	for (int i = 0; i < scene->nents; i++) {
+		if (i == skip || !is_solid(i)) continue;
+		ent_box(i, &eb);
+		if (x + r <= eb.x0 || x - r >= eb.x1 || z + r <= eb.z0 || z - r >= eb.z1) continue;
+		if (eb.y0 < y - 2) continue;
+		if (!found || eb.y0 < *top) { *top = eb.y0; found = 1; }
+	}
+	return found;
+}
+
+/* Dark octagon on the ground below an entity (subtractive blending). */
+static void draw_shadow(int i) {
+	const PFEntityDef *d = &scene->ents[i];
+	const EntState *e = &ents[i];
+	int32_t cx = e->x + d->bx, cz = e->z + d->bz, feet = e->y + d->by + d->hy;
+	int32_t top = 0;
+	if (!surface_below(cx, feet, cz, 4, i, &top)) return;
+	int h = top - feet;
+	if (h > 1200) return;
+	int r = imax(d->hx, d->hz) * (1200 - h) / 1200 + 2;
+	int gy = top - 1;
+
+	gte_SetRotMatrix(&view);
+	gte_SetTransMatrix(&view);
+	SVECTOR c = { cx, gy, cz };
+	SVECTOR pt[8];
+	for (int k = 0; k < 8; k++) {
+		int a = k * 512;
+		pt[k].vx = cx + ((icos(a) * r) >> 12);
+		pt[k].vy = gy;
+		pt[k].vz = cz + ((isin(a) * r) >> 12);
+	}
+	uint32_t *ot = db[db_active].ot;
+	int otz_slot = 0;
+	int dark = 64;
+	for (int k = 0; k < 8; k++) {
+		if (nextpri >= pkt_end) return;
+		int z0, z1, z2, otz;
+		gte_ldv3(&c, &pt[k], &pt[(k + 1) & 7]);
+		gte_rtpt();
+		gte_stsz3(&z0, &z1, &z2);
+		if (z0 < NEAR_Z || z1 < NEAR_Z || z2 < NEAR_Z) return;
+		gte_avsz3();
+		gte_stotz(&otz);
+		otz = (otz >> OT_SHIFT) - 2;
+		if (otz <= 1 || otz >= OT_LEN - 1) return;
+		if (!otz_slot) { otz_slot = otz; sort_tpage(ot + otz_slot, 0); }
+		POLY_F3 *p = (POLY_F3 *)nextpri;
+		setPolyF3(p);
+		setSemiTrans(p, 1);
+		gte_stsxy3(&p->x0, &p->x1, &p->x2);
+		setRGB0(p, dark, dark, dark);
+		addPrim(ot + otz_slot, p);
+		nextpri += sizeof(POLY_F3);
+	}
+	if (otz_slot) sort_tpage(ot + otz_slot, 2);
+}
+
+static void draw_scene(void) {
+	const PFGame *g = &pf_game;
+	for (int i = 0; i < scene->nents; i++) {
+		const PFEntityDef *d = &scene->ents[i];
+		EntState *e = &ents[i];
+		if (!e->active || d->mesh < 0 || d->mesh >= g->nmeshes) continue;
+		if (e->hidden) continue;
+
+		int dist = iabs(e->x - cam_eye.vx) + iabs(e->y - cam_eye.vy) + iabs(e->z - cam_eye.vz);
+		const PFMesh *m = &g->meshes[d->mesh];
+		int r = (m->radius * d->scale) >> 12;
+		if (dist - r > scene->draw_dist) continue;
+
+		draw_mesh(m, e, d->scale);
+		if (d->flags & FLAG_SHADOW) draw_shadow(i);
+	}
+}
+
+/* ---- Scene control ------------------------------------------------------ */
+
+static void scene_load(int idx) {
+	const PFGame *g = &pf_game;
+	if (idx < 0 || idx >= g->nscenes) idx = 0;
+	scene_idx = idx;
+	scene = &g->scenes[idx];
+	player = -1;
+	collected = to_collect = 0;
+	keys = 0;
+	msg_text = 0; msg_timer = 0;
+	int n = scene->nents < MAX_ENTS ? scene->nents : MAX_ENTS;
+	for (int i = 0; i < n; i++) {
+		const PFEntityDef *d = &scene->ents[i];
+		EntState *e = &ents[i];
+		e->x = d->x; e->y = d->y; e->z = d->z;
+		e->dx = e->dy = e->dz = 0;
+		e->rx = d->rx; e->ry = d->ry; e->rz = d->rz;
+		e->t = 0; e->vy = 0; e->mode = 0; e->inside = 0;
+		e->active = !(d->flags & FLAG_DISABLED);
+		e->hidden = (d->flags & FLAG_HIDDEN) != 0;
+		e->sinside = 0; e->noscript = 0;
+		e->x0 = e->ox = d->x; e->y0 = e->oy = d->y; e->z0 = e->oz = d->z;
+		e->pry = d->parent >= 0 ? scene->ents[d->parent].ry : 0;
+		if (d->behavior == BEH_PLAYER && player < 0) player = i;
+		if (d->behavior == BEH_COLLECT) to_collect++;
+	}
+	if (player >= 0) {
+		const PFEntityDef *d = &scene->ents[player];
+		spawn_x = d->x; spawn_y = d->y; spawn_z = d->z;
+		px = d->x << FP; py = d->y << FP; pz = d->z << FP;
+		pvx = pvy = pvz = 0;
+		pface = d->ry;
+		cam_yaw = scene->cam_mode >= CAM_SIDE ? scene->cam_yaw : d->ry;
+	}
+	grounded = 0; ground_ent = -1; air_time = 0; jump_buf = 0; jump_cut = 0;
+	time_left = scene->time_limit * 60;
+	fade = 255;
+	set_clear_color(scene->fog_on ? scene->fog : scene->bg);
+	gte_SetBackColor(scene->ambient[0], scene->ambient[1], scene->ambient[2]);
+	{
+		MATRIX cm = { { { ONE, 0, 0 }, { ONE, 0, 0 }, { ONE, 0, 0 } }, { 0, 0, 0 } };
+		gte_SetColorMatrix(&cm);
+	}
+	play_music(scene->music);
+	if (scene->nvars) memcpy(script_vars, scene->var_init, imin(scene->nvars, MAX_SCRIPT_VARS) * 4);
+	rng_state = 12345 + idx;
+	for (int i = 0; i < n; i++) script_call(i, CB_READY, 0);
+}
+
+static void respawn(void) {
+	px = spawn_x << FP; py = spawn_y << FP; pz = spawn_z << FP;
+	pvx = pvy = pvz = 0;
+	air_time = 0; jump_buf = 0;
+	if (scene->time_limit) time_left = scene->time_limit * 60;
+	fade = 255;
+}
+
+static void hurt_player(void) {
+	if (state != ST_PLAY) return;
+	sfx(SFX_HURT);
+	lives--;
+	state = lives > 0 ? ST_DEAD : ST_GAMEOVER;
+	state_timer = 0;
+}
+
+static void clear_stage(void) {
+	if (state != ST_PLAY) return;
+	sfx(SFX_CLEAR);
+	state = ST_CLEAR;
+	state_timer = 0;
+}
+
+static void add_coins(int n) {
+	int before = coins / 100;
+	coins += n;
+	if (coins / 100 > before) { lives++; sfx(SFX_1UP); }
+}
+
+/* ---- Events ------------------------------------------------------------- */
+
+static void set_active(int t, int on) {
+	if (t < 0 || t >= scene->nents) return;
+	ents[t].active = on;
+	if (!on && ground_ent == t) { grounded = 0; ground_ent = -1; }
+}
+
+static void run_actions(int first, int count) {
+	for (int k = 0; k < count; k++) {
+		int i = first + k;
+		if (i < 0 || i >= scene->nactions) return;
+		const PFAction *a = &scene->actions[i];
+		switch (a->type) {
+		case ACT_MESSAGE:
+			msg_text = (a->a >= 0 && a->a < scene->nstrings) ? scene->strings[a->a] : 0;
+			msg_timer = a->b ? a->b : 180; sfx(SFX_MESSAGE); break;
+		case ACT_ENABLE:  set_active(a->target, 1); break;
+		case ACT_DISABLE: set_active(a->target, 0); break;
+		case ACT_TOGGLE:  if (a->target >= 0 && a->target < scene->nents) set_active(a->target, !ents[a->target].active); break;
+		case ACT_TELEPORT:
+			px = a->a << FP; py = a->b << FP; pz = a->c << FP; pvx = pvy = pvz = 0; break;
+		case ACT_SCENE:   pending_scene = a->a; break;
+		case ACT_SOUND:   play_sound(a->a); break;
+		case ACT_CHECKPOINT: spawn_x = a->a; spawn_y = a->b; spawn_z = a->c; sfx(SFX_CHECKPOINT); break;
+		case ACT_SCORE:   score += a->a; break;
+		case ACT_LIFE:    lives += a->a; if (a->a > 0) sfx(SFX_1UP); break;
+		case ACT_HURT:    hurt_player(); break;
+		case ACT_CLEAR:   clear_stage(); break;
+		case ACT_MUSIC:   play_music(a->a); break;
+		}
+	}
+}
+
+/* ---- Scene tree ----------------------------------------------------------
+ * Children follow their parent: each frame they move by the parent's
+ * movement and turn with its Y rotation (around the parent). Pitch and roll
+ * of a parent are not passed on. Safe to call more than once per frame. */
+
+static void update_tree(void) {
+	/* A child's home is a fixed offset from its parent's start pose, turned
+	 * by however far the parent has turned since then, so it never drifts.
+	 * Whatever the child's own behaviour/script added on top of its home is
+	 * carried along and turned with it. Parents are always updated first
+	 * (depth order), and the function is idempotent. */
+	for (int depth = 1; depth <= scene->max_depth; depth++) {
+		for (int i = 0; i < scene->nents; i++) {
+			const PFEntityDef *d = &scene->ents[i];
+			if (d->depth != depth || d->parent < 0 || i == player) continue;
+			const PFEntityDef *pd = &scene->ents[d->parent];
+			EntState *e = &ents[i];
+			int32_t qx, qy, qz; int qry;
+			if (d->parent == player) { qx = px >> FP; qy = py >> FP; qz = pz >> FP; qry = pface; }
+			else { EntState *pe = &ents[d->parent]; qx = pe->x; qy = pe->y; qz = pe->z; qry = pe->ry; }
+			int rot = (qry - pd->ry) & 4095;
+			int s = isin(rot), c = icos(rot);
+			int32_t hx = d->x - pd->x, hz = d->z - pd->z;
+			int32_t nx = qx + ((hx * c + hz * s) >> 12);
+			int32_t ny = qy + (d->y - pd->y);
+			int32_t nz = qz + ((-hx * s + hz * c) >> 12);
+			int32_t ox = e->x - e->x0, oy = e->y - e->y0, oz = e->z - e->z0;
+			int dry = (int16_t)(qry - e->pry);
+			if (dry) {
+				s = isin(dry & 4095); c = icos(dry & 4095);
+				int32_t rx = (ox * c + oz * s) >> 12;
+				oz = (-ox * s + oz * c) >> 12; ox = rx;
+				e->ry += dry; e->pry = qry;
+			}
+			e->x0 = nx; e->y0 = ny; e->z0 = nz;
+			e->x = nx + ox; e->y = ny + oy; e->z = nz + oz;
+		}
+	}
+}
+
+/* ---- Script VM ------------------------------------------------------------
+ * Runs PSXScript bytecode (exporter/psxscript.py). editor/static/js/vm.js is
+ * a line-by-line port; keep them identical. Scripts see the editor's axes
+ * (Y up) and angles in degrees. */
+
+enum { OP_NOP, OP_PUSH8, OP_PUSH16, OP_PUSH32, OP_POP, OP_DUP, OP_LDL, OP_STL, OP_LDV, OP_STV,
+       OP_LDG, OP_STG, OP_LDP, OP_STP, OP_LDEP, OP_STEP,
+       OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
+       OP_BAND, OP_BOR, OP_BXOR, OP_SHL, OP_SHR, OP_NEG, OP_NOT,
+       OP_JMP, OP_JZ, OP_JNZ, OP_CALL, OP_RET, OP_CALLB, OP_SELF, OP_PLAYER,
+       OP_PRINTS, OP_PRINTI, OP_PRINTNL };
+
+static inline int ang_to_deg(int a) { int d = ((a & 4095) * 360 + 2048) >> 12; return d >= 360 ? d - 360 : d; }
+static inline int deg_to_ang(int32_t d) { return (d * 4096) / 360; }
+
+static int32_t isqrt(int32_t v) {
+	if (v <= 0) return 0;
+	uint32_t n = v, r = 0, bit = 1u << 30;
+	while (bit > n) bit >>= 2;
+	while (bit) {
+		if (n >= r + bit) { n -= r + bit; r = (r >> 1) + bit; } else r >>= 1;
+		bit >>= 2;
+	}
+	return r;
+}
+
+/* Engine-space position of an object (the player's lives in px/py/pz) */
+static void get_pos(int i, int32_t *x, int32_t *y, int32_t *z) {
+	if (i == player) { *x = px >> FP; *y = py >> FP; *z = pz >> FP; return; }
+	*x = ents[i].x; *y = ents[i].y; *z = ents[i].z;
+}
+static void set_pos(int i, int32_t x, int32_t y, int32_t z) {
+	if (i == player) { px = x << FP; py = y << FP; pz = z << FP; }
+	ents[i].x = x; ents[i].y = y; ents[i].z = z;
+}
+
+static int32_t prop_get(int i, int p) {
+	if (i < 0 || i >= scene->nents) return 0;
+	EntState *e = &ents[i];
+	int32_t x, y, z;
+	get_pos(i, &x, &y, &z);
+	switch (p) {
+	case 0: return x;
+	case 1: return -y;
+	case 2: return -z;
+	case 3: return ang_to_deg(e->rx);
+	case 4: return ang_to_deg(-(i == player ? pface : e->ry));
+	case 5: return ang_to_deg(-e->rz);
+	case 6: return e->active;
+	case 7: return !e->hidden;
+	case 8: return i == player ? -(pvy >> FP) : 0;
+	case 9: return i == player ? grounded : 0;
+	case 10: return i == player ? spawn_x : e->x0;
+	case 11: return -(i == player ? spawn_y : e->y0);
+	case 12: return -(i == player ? spawn_z : e->z0);
+	}
+	return 0;
+}
+
+static void prop_set(int i, int p, int32_t v) {
+	if (i < 0 || i >= scene->nents) return;
+	EntState *e = &ents[i];
+	int32_t x, y, z;
+	get_pos(i, &x, &y, &z);
+	switch (p) {
+	case 0: set_pos(i, v, y, z); break;
+	case 1: set_pos(i, x, -v, z); break;
+	case 2: set_pos(i, x, y, -v); break;
+	case 3: e->rx = deg_to_ang(v); break;
+	case 4: if (i == player) pface = -deg_to_ang(v); e->ry = -deg_to_ang(v); break;
+	case 5: e->rz = -deg_to_ang(v); break;
+	case 6: set_active(i, v != 0); break;
+	case 7: e->hidden = v == 0; break;
+	case 8:
+		if (i != player) break;
+		pvy = -(v << FP); jump_cut = 0;
+		if (v > 0) { grounded = 0; air_time = COYOTE + 1; }
+		break;
+	}
+}
+
+static int32_t glob_get(int g) {
+	switch (g) {
+	case 0: return score;
+	case 1: return coins;
+	case 2: return lives;
+	case 3: return keys;
+	case 4: return collected;
+	case 5: return (time_left + 59) / 60;
+	case 6: return frame;
+	case 7: return scene_idx;
+	}
+	return 0;
+}
+
+static void glob_set(int g, int32_t v) {
+	switch (g) {
+	case 0: score = v; break;
+	case 1: coins = 0; add_coins(v); break;
+	case 2: lives = v; break;
+	case 3: keys = v; break;
+	case 4: collected = v; break;
+	case 5: time_left = v * 60; break;
+	}
+}
+
+static void obj_box(int i, Box *b) {
+	if (i == player) player_box(b); else ent_box(i, b);
+}
+
+static int32_t builtin(int id, int self, const PFScript *s, int32_t *a) {
+	int32_t x, y, z, tx, ty, tz;
+	switch (id) {
+	case 0: return isin(deg_to_ang(a[0]) & 4095);
+	case 1: return icos(deg_to_ang(a[0]) & 4095);
+	case 2: return a[0] < 0 ? -a[0] : a[0];
+	case 3: return imin(a[0], a[1]);
+	case 4: return imax(a[0], a[1]);
+	case 5: return a[0] < a[1] ? a[1] : a[0] > a[2] ? a[2] : a[0];
+	case 6:
+		rng_state = rng_state * 1103515245u + 12345u;
+		return a[0] > 0 ? (int32_t)((rng_state >> 16) & 0x7fff) % a[0] : 0;
+	case 7: return isqrt(a[0]);
+	case 8: return ang_to_deg(iatan2(a[0], a[1]));
+	case 9:
+	case 21: {
+		int target = id == 9 ? a[1] : a[0];
+		int from = id == 9 ? a[0] : self;
+		if (target < 0 || target >= scene->nents || from < 0 || from >= scene->nents) return 0;
+		get_pos(from, &x, &y, &z);
+		get_pos(target, &tx, &ty, &tz);
+		int32_t dx = tx - x, dy = ty - y, dz = tz - z, sdx = dx, sdy = dy, sdz = dz;
+		int sh = 0;
+		while (iabs(sdx) > 16000 || iabs(sdy) > 16000 || iabs(sdz) > 16000) { sdx >>= 1; sdy >>= 1; sdz >>= 1; sh++; }
+		int32_t len = isqrt(sdx * sdx + sdy * sdy + sdz * sdz) << sh;
+		if (id == 9) return len;
+		if (len <= a[1] || len == 0) { set_pos(self, tx, ty, tz); return 1; }
+		set_pos(self, x + dx * a[1] / len, y + dy * a[1] / len, z + dz * a[1] / len);
+		return 0;
+	}
+	case 10: return (pad_now & a[0]) != 0;
+	case 11: return (pad_now & a[0]) && !(pad_prev & a[0]);
+	case 12: play_sound(a[0]); return 0;
+	case 13: play_music(a[0]); return 0;
+	case 14:
+		msg_text = (a[0] >= 0 && a[0] < s->nstrings) ? s->strings[a[0]] : 0;
+		msg_timer = a[1] > 0 ? a[1] : 180;
+		sfx(SFX_MESSAGE);
+		return 0;
+	case 15: set_active(a[0], 0); return 0;
+	case 16: hurt_player(); return 0;
+	case 17: clear_stage(); return 0;
+	case 18: pending_scene = a[0]; return 0;
+	case 19:
+		if (a[0] < 0 || a[0] >= s->nstrings) return -1;
+		for (int i = 0; i < scene->nents; i++)
+			if (!strcmp(scene->names[i], s->strings[a[0]])) return i;
+		return -1;
+	case 20: {
+		if (a[0] < 0 || a[0] >= scene->nents || a[1] < 0 || a[1] >= scene->nents) return 0;
+		Box b0, b1;
+		obj_box(a[0], &b0);
+		obj_box(a[1], &b1);
+		return overlap(&b0, &b1);
+	}
+	case 22:
+		if (a[0] < 0 || a[0] >= scene->nents) return 0;
+		get_pos(self, &x, &y, &z);
+		get_pos(a[0], &tx, &ty, &tz);
+		if (tx == x && tz == z) return 0;
+		ents[self].ry = iatan2(tx - x, tz - z);
+		if (self == player) pface = ents[self].ry;
+		return 0;
+	case 23: spawn_x = a[0]; spawn_y = -a[1]; spawn_z = -a[2]; return 0;
+	case 24: set_active(a[0], 1); return 0;
+	}
+	return 0;
+}
+
+static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1 };
+
+static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
+	printf("script error: %s in '%s' (object %d, at %d)\n", why, s->name, ent, pc);
+	ents[ent].noscript = 1;
+}
+
+/* Calls callback `cb` of entity `ent`'s script. Returns its result. */
+static int32_t script_call(int ent, int cb, int32_t arg) {
+	const PFEntityDef *d = &scene->ents[ent];
+	if (d->script < 0 || d->script >= pf_game.nscripts || ents[ent].noscript) return 0;
+	const PFScript *s = &pf_game.scripts[d->script];
+	int fn = s->cb[cb];
+	if (fn < 0) return 0;
+	int32_t st[VM_STACK];
+	struct { uint16_t pc, bp; } fr[VM_FRAMES];
+	int32_t *vars = script_vars + d->vars;
+	const uint8_t *code = s->code;
+	int sp = 0, nf = 0, budget = VM_BUDGET;
+	const PFFunc *f = &s->funcs[fn];
+	if (f->nargs) st[sp++] = arg;
+	int bp = sp - f->nargs;
+	for (int k = f->nargs; k < f->nlocals; k++) st[sp++] = 0;
+	int pc = f->addr;
+	int32_t a, b;
+#define POP()   (st[--sp])
+#define PUSH(v) (st[sp++] = (v))
+	for (;;) {
+		if (--budget < 0) { script_fail(ent, s, "too many steps (endless loop?)", pc); return 0; }
+		if (sp > VM_STACK - 8) { script_fail(ent, s, "stack overflow", pc); return 0; }
+		int op = code[pc++];
+		switch (op) {
+		case OP_NOP: break;
+		case OP_PUSH8: PUSH((int8_t)code[pc]); pc++; break;
+		case OP_PUSH16: PUSH((int16_t)(code[pc] | (code[pc + 1] << 8))); pc += 2; break;
+		case OP_PUSH32:
+			PUSH((int32_t)((uint32_t)code[pc] | ((uint32_t)code[pc + 1] << 8) |
+			               ((uint32_t)code[pc + 2] << 16) | ((uint32_t)code[pc + 3] << 24)));
+			pc += 4; break;
+		case OP_POP: sp--; break;
+		case OP_DUP: a = st[sp - 1]; PUSH(a); break;
+		case OP_LDL: PUSH(st[bp + code[pc]]); pc++; break;
+		case OP_STL: st[bp + code[pc]] = POP(); pc++; break;
+		case OP_LDV: PUSH(vars[code[pc]]); pc++; break;
+		case OP_STV: vars[code[pc]] = POP(); pc++; break;
+		case OP_LDG: PUSH(glob_get(code[pc])); pc++; break;
+		case OP_STG: glob_set(code[pc], POP()); pc++; break;
+		case OP_LDP: PUSH(prop_get(ent, code[pc])); pc++; break;
+		case OP_STP: prop_set(ent, code[pc], POP()); pc++; break;
+		case OP_LDEP: a = POP(); PUSH(prop_get(a, code[pc])); pc++; break;
+		case OP_STEP: b = POP(); a = POP(); prop_set(a, code[pc], b); pc++; break;
+		case OP_ADD: b = POP(); a = POP(); PUSH((int32_t)((uint32_t)a + (uint32_t)b)); break;
+		case OP_SUB: b = POP(); a = POP(); PUSH((int32_t)((uint32_t)a - (uint32_t)b)); break;
+		case OP_MUL: b = POP(); a = POP(); PUSH((int32_t)((uint32_t)a * (uint32_t)b)); break;
+		case OP_DIV: b = POP(); a = POP(); PUSH(b == 0 ? 0 : (b == -1 ? (int32_t)(0u - (uint32_t)a) : a / b)); break;
+		case OP_MOD: b = POP(); a = POP(); PUSH(b == 0 || b == -1 ? 0 : a % b); break;
+		case OP_EQ: b = POP(); a = POP(); PUSH(a == b); break;
+		case OP_NE: b = POP(); a = POP(); PUSH(a != b); break;
+		case OP_LT: b = POP(); a = POP(); PUSH(a < b); break;
+		case OP_LE: b = POP(); a = POP(); PUSH(a <= b); break;
+		case OP_GT: b = POP(); a = POP(); PUSH(a > b); break;
+		case OP_GE: b = POP(); a = POP(); PUSH(a >= b); break;
+		case OP_BAND: b = POP(); a = POP(); PUSH(a & b); break;
+		case OP_BOR: b = POP(); a = POP(); PUSH(a | b); break;
+		case OP_BXOR: b = POP(); a = POP(); PUSH(a ^ b); break;
+		case OP_SHL: b = POP(); a = POP(); PUSH((int32_t)((uint32_t)a << (b & 31))); break;
+		case OP_SHR: b = POP(); a = POP(); PUSH(a >> (b & 31)); break;
+		case OP_NEG: a = POP(); PUSH((int32_t)(0u - (uint32_t)a)); break;
+		case OP_NOT: a = POP(); PUSH(!a); break;
+		case OP_JMP: pc = code[pc] | (code[pc + 1] << 8); break;
+		case OP_JZ: a = POP(); pc = a ? pc + 2 : (code[pc] | (code[pc + 1] << 8)); break;
+		case OP_JNZ: a = POP(); pc = a ? (code[pc] | (code[pc + 1] << 8)) : pc + 2; break;
+		case OP_CALL:
+			f = &s->funcs[code[pc++]];
+			if (nf >= VM_FRAMES || sp + f->nlocals > VM_STACK - 8) { script_fail(ent, s, "calls nested too deep", pc); return 0; }
+			fr[nf].pc = pc; fr[nf].bp = bp; nf++;
+			bp = sp - f->nargs;
+			for (int k = f->nargs; k < f->nlocals; k++) st[sp++] = 0;
+			pc = f->addr;
+			break;
+		case OP_RET:
+			a = POP();
+			sp = bp;
+			if (nf == 0) return a;
+			nf--; pc = fr[nf].pc; bp = fr[nf].bp;
+			PUSH(a);
+			break;
+		case OP_CALLB: {
+			int id = code[pc++];
+			int n = id < (int)sizeof(builtin_nargs) ? builtin_nargs[id] : 0;
+			sp -= n;
+			a = builtin(id, ent, s, st + sp);
+			if (ents[ent].noscript) return 0;
+			PUSH(a);
+			break;
+		}
+		case OP_SELF: PUSH(ent); break;
+		case OP_PLAYER: PUSH(player); break;
+		case OP_PRINTS: a = code[pc] | (code[pc + 1] << 8); pc += 2; if (a < s->nstrings) printf("%s", s->strings[a]); break;
+		case OP_PRINTI: printf("%d", (int)POP()); break;
+		case OP_PRINTNL: printf("\n"); break;
+		default: script_fail(ent, s, "bad instruction", pc - 1); return 0;
+		}
+	}
+#undef POP
+#undef PUSH
+}
+
+/* ---- Behaviours --------------------------------------------------------- */
+
+static void update_entities(void) {
+	for (int i = 0; i < scene->nents; i++) {
+		const PFEntityDef *d = &scene->ents[i];
+		EntState *e = &ents[i];
+		e->ox = e->x; e->oy = e->y; e->oz = e->z;
+		if (d->behavior == BEH_FALLING && !e->active) {
+			/* respawn fallen platforms after 3 seconds */
+			if (++e->t > 180) { e->active = 1; e->mode = 0; e->t = 0; e->x = e->x0; e->y = e->y0; e->z = e->z0; }
+			continue;
+		}
+		if (!e->active) continue;
+		switch (d->behavior) {
+		case BEH_SPINNER:
+			e->ry += d->p[0] ? d->p[0] : 32;
+			break;
+		case BEH_COLLECT:
+		case BEH_KEY:
+		case BEH_COIN:
+			e->ry += d->behavior == BEH_COIN ? 96 : 48;
+			e->t += 64;
+			e->y = e->y0 + ((isin(e->t) * 8) >> 12);
+			break;
+		case BEH_CHECKPOINT:
+			if (e->mode) e->ry += 64;
+			break;
+		case BEH_PATROL:
+		case BEH_MOVER: {
+			int spd = d->p[3] ? d->p[3] : 16;
+			e->t += spd;
+			int k = (ONE - icos(e->t)) >> 1;
+			int32_t nx = e->x0 + ((d->p[0] * k) >> 12);
+			int32_t ny = e->y0 + ((d->p[1] * k) >> 12);
+			int32_t nz = e->z0 + ((d->p[2] * k) >> 12);
+			int32_t mx = nx - e->x, mz = nz - e->z;
+			e->x = nx; e->y = ny; e->z = nz;
+			if (d->behavior == BEH_PATROL && (mx || mz))
+				e->ry = iatan2(mx, mz);
+			break;
+		}
+		case BEH_CHASER: {
+			if (player < 0) break;
+			int range = d->p[0] ? d->p[0] : 600, spd = d->p[1] ? d->p[1] : 3;
+			int tx = (px >> FP) - e->x, tz = (pz >> FP) - e->z;
+			int dist = iabs(tx) + iabs(tz);
+			if (dist > range || dist < 8 || state != ST_PLAY) {
+				/* drift back home */
+				tx = e->x0 - e->x; tz = e->z0 - e->z;
+				if (iabs(tx) + iabs(tz) < 4) break;
+				spd = spd > 1 ? spd / 2 : 1;
+			}
+			int a = iatan2(tx, tz);
+			e->x += (isin(a) * spd) >> 12; e->z += (icos(a) * spd) >> 12;
+			e->ry = a;
+			break;
+		}
+		case BEH_FALLING:
+			if (e->mode == 1) {                       /* shaking */
+				e->t++;
+				e->x = e->x0 + ((e->t & 2) ? 2 : -2);
+				if (e->t >= (d->p[0] ? d->p[0] : 30)) { e->mode = 2; e->vy = 0; e->x = e->x0; }
+			} else if (e->mode == 2) {                /* falling */
+				e->vy += 1;
+				e->y += e->vy;
+				if (e->y > scene->kill_y + 400) { e->active = 0; e->t = 0; }
+			}
+			break;
+		default:
+			break;
+		}
+	}
+	if (state == ST_PLAY)
+		for (int i = 0; i < scene->nents; i++)
+			if (ents[i].active) script_call(i, CB_PROCESS, 0);
+	update_tree();
+	for (int i = 0; i < scene->nents; i++) {
+		EntState *e = &ents[i];
+		e->dx = e->x - e->ox; e->dy = e->y - e->oy; e->dz = e->z - e->oz;
+	}
+}
+
+static void update_player(void) {
+	if (player < 0) return;
+	const PFEntityDef *d = &scene->ents[player];
+	int speed = d->p[0] ? d->p[0] : 6;
+	int jump  = d->p[1] ? d->p[1] : 14;
+	int32_t prev_feet = (py >> FP) + d->by + d->hy;
+
+	/* Camera-relative movement */
+	int in_x = 0, in_z = 0;
+	if (HELD(PAD_LEFT))  in_x -= 127;
+	if (HELD(PAD_RIGHT)) in_x += 127;
+	if (HELD(PAD_UP))    in_z += 127;
+	if (HELD(PAD_DOWN))  in_z -= 127;
+	if (stick_x || stick_y) { in_x = stick_x; in_z = -stick_y; }
+	if (scene->cam_mode == CAM_SIDE) in_z = 0;     /* 2.5D: left/right only */
+
+	int s = isin(cam_yaw), c = icos(cam_yaw);
+	int32_t wx = (in_x * c + in_z * s) >> 12;
+	int32_t wz = (-in_x * s + in_z * c) >> 12;
+	pvx = (wx * speed << FP) / 127;
+	pvz = (wz * speed << FP) / 127;
+	if (wx || wz) pface = iatan2(wx, wz);
+
+	/* Jumping: buffered press, coyote time, variable height */
+	if (PRESSED(PAD_CROSS)) jump_buf = JUMP_BUFFER;
+	else if (jump_buf) jump_buf--;
+	if (jump_buf && air_time <= COYOTE) {
+		pvy = -(jump << FP);
+		jump_buf = 0; air_time = COYOTE + 1; jump_cut = 1;
+		sfx(SFX_JUMP);
+	}
+	if (jump_cut && !HELD(PAD_CROSS) && pvy < 0) { pvy /= 2; jump_cut = 0; }
+	if (pvy >= 0) jump_cut = 0;
+
+	pvy += 1 << (FP - 1);
+	if (pvy > (24 << FP)) pvy = 24 << FP;
+
+	if (grounded && ground_ent >= 0) {
+		const EntState *g = &ents[ground_ent];
+		px += g->dx << FP; pz += g->dz << FP;
+		if (g->dy) py += g->dy << FP;
+	}
+
+	grounded = 0;
+	ground_ent = -1;
+	move_axis(0, pvx);
+	move_axis(2, pvz);
+	move_axis(1, pvy);
+	if (!grounded && pvy >= 0) ground_probe();
+	if (scene->cam_mode == CAM_SIDE) {            /* stay on the depth plane */
+		int32_t fs = isin(cam_yaw), fc = icos(cam_yaw);
+		int32_t ox = (px >> FP) - spawn_x, oz = (pz >> FP) - spawn_z;
+		int32_t along = (ox * fs + oz * fc) >> 12;
+		px -= ((along * fs) >> 12) << FP; pz -= ((along * fc) >> 12) << FP;
+	}
+	air_time = grounded ? 0 : air_time + 1;
+
+	/* Ground reactions */
+	if (grounded && ground_ent >= 0) {
+		const PFEntityDef *g = &scene->ents[ground_ent];
+		EntState *ge = &ents[ground_ent];
+		if (g->behavior == BEH_SPRING) {
+			pvy = -((g->p[0] ? g->p[0] : 22) << FP);
+			grounded = 0; air_time = COYOTE + 1; jump_cut = 0;
+			sfx(SFX_SPRING);
+		} else if (g->behavior == BEH_FALLING && ge->mode == 0) {
+			ge->mode = 1; ge->t = 0;
+		}
+	}
+
+	EntState *e = &ents[player];
+	e->x = px >> FP; e->y = py >> FP; e->z = pz >> FP;
+	e->ry = pface;
+
+	if (e->y > scene->kill_y) { hurt_player(); return; }
+
+	/* Interactions */
+	Box pb, eb;
+	player_box(&pb);
+	for (int i = 0; i < scene->nents; i++) {
+		const PFEntityDef *o = &scene->ents[i];
+		EntState *oe = &ents[i];
+		if (i == player || !oe->active) continue;
+		int b = o->behavior;
+		if (b == BEH_DOOR) {
+			/* touching a door with the right key opens it */
+			ent_box(i, &eb);
+			eb.x0 -= 4; eb.x1 += 4; eb.z0 -= 4; eb.z1 += 4;
+			if (overlap(&pb, &eb) && (keys & (1 << (o->p[0] & 7)))) { set_active(i, 0); sfx(SFX_DOOR); }
+			continue;
+		}
+		if (b != BEH_COLLECT && b != BEH_PATROL && b != BEH_HAZARD && b != BEH_GOAL &&
+		    b != BEH_CHECKPOINT && b != BEH_KEY && b != BEH_TRIGGER && b != BEH_CHASER && b != BEH_COIN) continue;
+		ent_box(i, &eb);
+		int in = overlap(&pb, &eb);
+		if (b == BEH_TRIGGER) {
+			int fire = (o->p[2] & 2) ? (in && PRESSED(PAD_CROSS)) : (in && !oe->inside);
+			oe->inside = in;
+			if (fire) {
+				run_actions(o->p[0], o->p[1]);
+				if (o->p[2] & 1) oe->active = 0;
+			}
+			continue;
+		}
+		if (!in) continue;
+		switch (b) {
+		case BEH_COLLECT:
+			oe->active = 0; collected++; score += 100; sfx(SFX_GEM);
+			break;
+		case BEH_COIN:
+			oe->active = 0; add_coins(1); score += o->p[0] ? o->p[0] : 10; sfx(SFX_COIN);
+			break;
+		case BEH_KEY:
+			oe->active = 0; keys |= 1 << (o->p[0] & 7); sfx(SFX_KEY);
+			break;
+		case BEH_CHECKPOINT:
+			if (!oe->mode) {
+				oe->mode = 1;
+				spawn_x = oe->x; spawn_y = oe->y - 4; spawn_z = oe->z;
+				sfx(SFX_CHECKPOINT);
+			}
+			break;
+		case BEH_PATROL:
+		case BEH_CHASER:
+			/* stomp: falling onto the enemy's top from above */
+			if ((o->flags & FLAG_STOMP) && pvy > 0 && prev_feet <= eb.y0 + 8) {
+				oe->active = 0;
+				pvy = -(10 << FP); jump_cut = 0;
+				score += 200;
+				sfx(SFX_STOMP);
+				break;
+			}
+			hurt_player();
+			return;
+		case BEH_HAZARD:
+			hurt_player();
+			return;
+		case BEH_GOAL:
+			if (o->p[0] || collected >= to_collect) clear_stage();
+			break;
+		}
+	}
+
+	/* Script callbacks: touching counts standing on/next to it (box grown by 1) */
+	for (int i = 0; i < scene->nents && state == ST_PLAY; i++) {
+		const PFEntityDef *o = &scene->ents[i];
+		EntState *oe = &ents[i];
+		if (i == player || o->script < 0) continue;
+		int in = 0;
+		if (oe->active) {
+			ent_box(i, &eb);
+			eb.x0--; eb.y0--; eb.z0--; eb.x1++; eb.y1++; eb.z1++;
+			in = overlap(&pb, &eb);
+		}
+		int was = oe->sinside;
+		oe->sinside = in;
+		if (in && !was) script_call(i, CB_ENTER, player);
+		if (!in && was) script_call(i, CB_EXIT, player);
+		if (in && PRESSED(PAD_CROSS) && oe->active) script_call(i, CB_INTERACT, player);
+	}
+
+	if (scene->time_limit && state == ST_PLAY) {
+		if (--time_left <= 0) hurt_player();
+	}
+}
+
+static void update_camera(void) {
+	if (scene->cam_mode == CAM_FOLLOW) {
+		if (HELD(PAD_L1) || HELD(PAD_L2)) cam_yaw -= 40;
+		if (HELD(PAD_R1) || HELD(PAD_R2)) cam_yaw += 40;
+	}
+	if (player >= 0) {
+		cam_at.vx = px >> FP;
+		cam_at.vy = (py >> FP) - scene->cam_height / 3;
+		cam_at.vz = pz >> FP;
+	}
+	if (scene->cam_mode == CAM_FIXED || player < 0) {
+		cam_eye.vx = scene->cam_pos[0];
+		cam_eye.vy = scene->cam_pos[1];
+		cam_eye.vz = scene->cam_pos[2];
+		if (player < 0) { cam_at.vx = 0; cam_at.vy = 0; cam_at.vz = 0; }
+	} else {
+		int dist = scene->cam_dist, height = scene->cam_height;
+		if (scene->cam_mode == CAM_TOP) { height = dist; dist = dist / 4; }
+		VECTOR want = {
+			cam_at.vx - ((isin(cam_yaw) * dist) >> 12),
+			cam_at.vy - height,
+			cam_at.vz - ((icos(cam_yaw) * dist) >> 12)
+		};
+		cam_eye.vx += (want.vx - cam_eye.vx) >> 2;
+		cam_eye.vy += (want.vy - cam_eye.vy) >> 2;
+		cam_eye.vz += (want.vz - cam_eye.vz) >> 2;
+	}
+	look_at(&cam_eye, &cam_at, &view);
+}
+
+/* ---- Main loop ---------------------------------------------------------- */
+
+static void snap_camera(void) {
+	int dist = scene->cam_dist, height = scene->cam_height;
+	if (scene->cam_mode == CAM_TOP) { height = dist; dist = dist / 4; }
+	cam_eye.vx = (px >> FP) - ((isin(cam_yaw) * dist) >> 12);
+	cam_eye.vy = (py >> FP) - height;
+	cam_eye.vz = (pz >> FP) - ((icos(cam_yaw) * dist) >> 12);
+}
+
+static void start_game(void) {
+	lives = pf_game.lives ? pf_game.lives : 3;
+	coins = score = 0;
+	scene_load(0);
+	snap_camera();
+	state = ST_PLAY;
+}
+
+static void go_title(void) {
+	scene_load(0);
+	snap_camera();
+	play_music(pf_game.title_music);
+	state = ST_TITLE;
+}
+
+static void draw_hud(void) {
+	text(8, 12, "%s", scene->name);
+	text(8, 20, "LIVES %d  SCORE %d", lives, score);
+	char line[64];
+	int n = 0;
+	if (to_collect) n += sprintf(line + n, "GEMS %d/%d  ", collected, to_collect);
+	n += sprintf(line + n, "COINS %d", coins);
+	if (keys) {
+		n += sprintf(line + n, "  KEYS ");
+		for (int k = 0; k < 8; k++) if (keys & (1 << k)) line[n++] = '1' + k;
+		line[n] = 0;
+	}
+	text(8, 28, "%s", line);
+	if (scene->time_limit) text(SCREEN_W - 80, 12, "TIME %3d", (time_left + 59) / 60);
+	if (msg_timer > 0 && msg_text) {
+		hud_box_y0 = 172; hud_box_y1 = 228;
+		text(16, 180, "%s", msg_text);
+	}
+}
+
+int main(void) {
+	video_init();
+	input_init();
+	audio_init();
+	upload_textures();
+
+	go_title();
+
+	for (;;) {
+		input_poll();
+		frame++;
+		state_timer++;
+
+		switch (state) {
+		case ST_TITLE:
+			cam_yaw += 6;
+			update_entities();
+			snap_camera();
+			set_clear_color(pf_game.title_bg);
+			text_c(72, pf_game.title);
+			text_c(96, pf_game.subtitle);
+			if ((frame >> 5) & 1) text_c(160, "PRESS START");
+			if (PRESSED(PAD_START) || PRESSED(PAD_CROSS)) { sfx(SFX_SELECT); start_game(); }
+			break;
+
+		case ST_PLAY:
+			update_entities();
+			update_player();
+			update_tree();      /* children of the player follow it */
+			if (msg_timer > 0) msg_timer--;
+			if (pending_scene >= 0) {
+				int s = pending_scene; pending_scene = -1;
+				scene_load(s); snap_camera();
+			}
+			draw_hud();
+			if (PRESSED(PAD_START) && state == ST_PLAY) { state = ST_PAUSE; pause_sel = 0; sfx(SFX_SELECT); }
+			break;
+
+		case ST_PAUSE: {
+			static const char *items[3] = { "RESUME", "RESTART STAGE", "QUIT TO TITLE" };
+			draw_hud();
+			hud_box_y0 = 80; hud_box_y1 = 160;
+			text_c(88, "PAUSED");
+			for (int k = 0; k < 3; k++) {
+				char buf[32];
+				sprintf(buf, "%s %s", k == pause_sel ? ">" : " ", items[k]);
+				text(104, 108 + k * 12, "%s", buf);
+			}
+			if (PRESSED(PAD_UP))   { pause_sel = (pause_sel + 2) % 3; sfx(SFX_SELECT); }
+			if (PRESSED(PAD_DOWN)) { pause_sel = (pause_sel + 1) % 3; sfx(SFX_SELECT); }
+			if (PRESSED(PAD_START)) pause_sel = 0, state = ST_PLAY;
+			else if (PRESSED(PAD_CROSS)) {
+				sfx(SFX_SELECT);
+				if (pause_sel == 0) state = ST_PLAY;
+				else if (pause_sel == 1) { scene_load(scene_idx); snap_camera(); state = ST_PLAY; }
+				else go_title();
+			}
+			break;
+		}
+
+		case ST_DEAD:
+			update_entities();
+			draw_hud();
+			text_c(112, "OUCH!");
+			if (state_timer > 20) fade = imin(255, (state_timer - 20) * 8);
+			if (state_timer > 60) { respawn(); snap_camera(); state = ST_PLAY; }
+			break;
+
+		case ST_CLEAR:
+			update_entities();
+			draw_hud();
+			text_c(112, "STAGE CLEAR!");
+			if (state_timer > 60) fade = imin(255, (state_timer - 60) * 8);
+			if (state_timer > 92) {
+				if (scene_idx + 1 >= pf_game.nscenes) {
+					state = ST_WIN; state_timer = 0; fade = 0;
+				} else {
+					scene_load(scene_idx + 1);
+					snap_camera();
+					state = ST_PLAY;
+				}
+			}
+			break;
+
+		case ST_WIN:
+			text_c(96, "YOU WIN!");
+			text_c(112, "THANKS FOR PLAYING");
+			{ char b[40]; sprintf(b, "FINAL SCORE %d", score); text_c(132, b); }
+			if ((frame >> 5) & 1) text_c(160, "PRESS START");
+			if (PRESSED(PAD_START)) go_title();
+			break;
+
+		case ST_GAMEOVER:
+			text_c(104, "GAME OVER");
+			if ((frame >> 5) & 1) text_c(140, "PRESS START");
+			if (PRESSED(PAD_START)) go_title();
+			break;
+		}
+
+		/* fade in after loads / respawns */
+		if ((state == ST_PLAY || state == ST_TITLE) && fade > 0) fade = imax(0, fade - 16);
+
+		if (state != ST_TITLE) set_clear_color(scene->fog_on ? scene->fog : scene->bg);
+		if (state != ST_PAUSE) update_camera();
+		else look_at(&cam_eye, &cam_at, &view);
+		draw_scene();
+		draw_overlay();
+		video_flip();
+	}
+	return 0;
+}

@@ -1,0 +1,22 @@
+{
+  "sounds": [
+    {"name": "jump",       "kind": "sfx", "wave": "square",   "freq": 300, "freqEnd": 720,  "dur": 0.16, "attack": 0.005, "volume": 70},
+    {"name": "coin",       "kind": "sfx", "wave": "square",   "freq": 988, "freqEnd": 988,  "dur": 0.22, "attack": 0.002, "arp": [0, 5], "volume": 60},
+    {"name": "gem",        "kind": "sfx", "wave": "triangle", "freq": 660, "freqEnd": 660,  "dur": 0.36, "attack": 0.002, "arp": [0, 4, 7, 12], "volume": 100},
+    {"name": "hurt",       "kind": "sfx", "wave": "saw",      "freq": 420, "freqEnd": 70,   "dur": 0.45, "attack": 0.002, "volume": 90},
+    {"name": "stomp",      "kind": "sfx", "wave": "noise",    "freq": 900, "freqEnd": 150,  "dur": 0.16, "attack": 0.002, "volume": 90},
+    {"name": "spring",     "kind": "sfx", "wave": "triangle", "freq": 180, "freqEnd": 900,  "dur": 0.32, "attack": 0.002, "volume": 100},
+    {"name": "key",        "kind": "sfx", "wave": "square",   "freq": 523, "freqEnd": 523,  "dur": 0.42, "attack": 0.002, "arp": [0, 7, 12, 19], "volume": 60},
+    {"name": "door",       "kind": "sfx", "wave": "noise",    "freq": 200, "freqEnd": 60,   "dur": 0.5,  "attack": 0.03,  "volume": 80},
+    {"name": "checkpoint", "kind": "sfx", "wave": "triangle", "freq": 392, "freqEnd": 392,  "dur": 0.5,  "attack": 0.002, "arp": [0, 4, 7, 12, 16], "volume": 100},
+    {"name": "clear",      "kind": "melody", "wave": "square", "tempo": 300, "notes": "C5 E5 G5 C6 - G5 C6 C6", "volume": 55, "loop": false},
+    {"name": "select",     "kind": "sfx", "wave": "square",   "freq": 880, "freqEnd": 880,  "dur": 0.06, "attack": 0.001, "volume": 45},
+    {"name": "message",    "kind": "sfx", "wave": "triangle", "freq": 660, "freqEnd": 880,  "dur": 0.12, "attack": 0.002, "volume": 80},
+    {"name": "1up",        "kind": "melody", "wave": "square", "tempo": 600, "notes": "E5 G5 E6 C6 D6 G6", "volume": 55, "loop": false}
+  ],
+  "sfx": {
+    "jump": "jump", "coin": "coin", "gem": "gem", "hurt": "hurt", "stomp": "stomp",
+    "spring": "spring", "key": "key", "door": "door", "checkpoint": "checkpoint",
+    "clear": "clear", "select": "select", "message": "message", "1up": "1up"
+  }
+}

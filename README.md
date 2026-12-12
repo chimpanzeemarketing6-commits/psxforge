@@ -1,0 +1,225 @@
+# PSXForge
+
+A game engine and visual editor for making **real Sony PlayStation (PS1) games**.
+
+You build levels in a browser-based editor that previews them the way PS1 hardware draws them. You play-test instantly, then press **Build PS1 Disc**. The result is a genuine PS1 executable (`.exe`) and CD image (`.bin`/`.cue`). They run in PS1 emulators and on real consoles.
+
+```
+editor (browser GUI)  ──►  project.json  ──►  exporter  ──►  C code + PSn00bSDK project  ──►  .exe / .bin / .cue
+     ▲ preview & play mode use the same maths as the PS1 runtime ┘
+```
+
+## Quick start
+
+```bash
+python3 editor/server.py          # opens http://localhost:8642
+```
+
+Only Python 3 and a modern browser are needed for editing, play-testing and **Export C**.
+To compile disc images you also need PSn00bSDK (see below).
+
+The `demo` project, *Gem Quest*, has two stages. Press **▶ Play** to try it.
+
+## The editor
+
+| Area | What it does |
+|---|---|
+| **Scene tab** | Pick and add scenes. One-click "add" buttons: Player, Ground, Block, Platform, Moving platform, Gem, Enemy, Spikes, Goal, Decoration, Ramp, Pillar, Coin, Checkpoint, Spring, Key, Door, Chaser, Falling block, Switch, Trigger zone. Entity list. |
+| **Assets tab** | Mesh library: built-in low-poly primitives and **.OBJ import** (auto-scaled). Textures: **import any image**, which is quantised to a 16-colour 4bpp PS1 texture. Procedural textures. |
+| **Audio tab** | Sound effects and music. Make sounds with the built-in synthesizer (effects with pitch sweeps and arpeggios, or melodies written as notes like `C4 E4 G4:2 -`), or **import WAV/OGG/MP3**. ▶ previews a sound. A meter shows how much of the PS1's 512 KB sound RAM is used. |
+| **Viewport** | 320×240 software renderer that mimics the PS1: affine texture warping, vertex snapping, 15-bit colour with dithering, ordering-table depth sorting (no z-buffer). |
+| **Inspector** | Edit the selected entity, mesh, texture, scene or the game settings. |
+| **▶ Play** | Runs the actual game logic, ported 1:1 from the C runtime, in the editor. Supports keyboard and gamepad. |
+| **Build PS1 Disc** | Exports and compiles with PSn00bSDK. Download links appear for `.exe`, `.bin`, `.cue` and `source.zip`. |
+| **Export C** | Generates the PSn00bSDK C project without compiling. Use it if you build on another machine. |
+
+**Editing**
+
+Press **?** or **F1** in the editor for the full shortcut list.
+
+- **Selection:** click to select. Ctrl-click adds or removes entities. Shift-click in the list selects a range. Ctrl+A selects everything that isn't locked.
+- **Moving:** drag moves the selection on the ground plane, and Shift+drag moves it up or down. Groups move together.
+- **Precise placement:** arrow keys and PgUp/PgDn nudge by the snap size (Shift = ×4). Set the snap size in the status bar. **R** rotates 90°; a group turns around the last-clicked entity.
+- **End** drops the selection onto the surface below. The multi-select inspector can also align entities on X, Y or Z, or set mesh, behaviour, scale and Solid for all of them at once.
+- **Clipboard:** Ctrl+C / X / V copy, cut and paste entities. The meshes and textures they use come with them, so you can paste between scenes and between projects.
+- **Hide and lock:** **H** hides entities in the editor only, and Alt+H shows them all. **L** locks entities so clicks go through them. Both are also icons in the entity list. The filter box searches by name or behaviour; press Esc to clear it.
+- **Camera:** 1 / 3 / 7 switch to front, side and top views (add Ctrl for the opposite side). F focuses the selection and Home frames the whole scene.
+- **Playing:** P plays the current scene. **Shift+P** plays from wherever the view is centred, so you can test a tricky jump without replaying the stage.
+
+**Safety net**
+
+- **Problems panel** (status bar): live checks for a missing player or goal, extra players, a spawn over thin air, entities below the death height, movers with no offset, and values outside the PS1's 16-bit range. It also flags too many triangles or textures, unused assets, trigger actions whose target was renamed or deleted, doors without a matching key, disabled entities nothing enables, missing sounds, and sound data that won't fit in SPU RAM. Click a problem to jump to the entity, mesh or scene. **Remove unused assets** (Assets tab) cleans up.
+- **Autosave:** every change is autosaved in the browser. If the tab closes before you save, you're offered the changes back the next time you open the project.
+- **Undo/redo:** Ctrl+Z / Ctrl+Y undo and redo. Ctrl+S saves.
+- **Project files:** **Save As** copies a project. ⤓ downloads the project file and ⤒ imports one, for backups or sharing.
+
+**Play-mode controls:** Arrows/WASD move, Space = ✕ (jump), K = ○, U = □, I = △, Q/E = L1/R1 (camera), Z/C = L2/R2, Backspace = SELECT, Enter = START (pause), Esc stops play mode. A USB gamepad works too. Sounds play in play mode; "Mute play" on the Audio tab turns them off.
+
+### Game model
+
+Each scene is a list of entities. Each entity has a mesh, a transform and a **behaviour**:
+
+| Behaviour | Meaning |
+|---|---|
+| `static` | Scenery. Tick **Solid** to make it collidable. |
+| `player` | D-pad/analog stick moves relative to the camera. ✕ jumps. L1/R1 rotate the camera. Has speed and jump parameters. |
+| `collect` | Pickup. Collect all of them to open the goal. |
+| `goal` | Finishes the stage. The goal can be set to "always open". |
+| `patrol` | Enemy that ping-pongs along an offset. It hurts on touch. |
+| `mover` | Moving platform along an offset. The player rides it. |
+| `hazard` | Hurts on touch. |
+| `spinner` | Spinning decoration. |
+| `coin` | +1 coin and some score. Every 100 coins gives an extra life. |
+| `checkpoint` | Touch it and you respawn there instead of at the start. |
+| `spring` | Solid; launches the player into the air. Launch power is a parameter. |
+| `key` / `door` | Keys are numbered 1–8. A door is solid until the player touches it holding the key with the same number. |
+| `chaser` | Enemy that chases the player when they come within its sight range, and walks home otherwise. |
+| `falling` | Platform that shakes when stood on, falls after a delay, and comes back 3 seconds later. |
+| `trigger` | Runs a list of **actions** when the player walks in, or when they press ✕ inside it (a switch). It can fire once or every time. Without a mesh it is an invisible zone with a size you set. |
+
+**Entity options:** *Solid*, *Hidden*, *Blob shadow* (a dark circle on the ground under it), *Starts disabled* (not there until a trigger enables it) and, for enemies, *Stompable* (jumping on it defeats it and bounces you up).
+
+**Trigger actions** are edited in the inspector and run in order: show a **message** box, **enable**, **disable** or **toggle** another entity (open a gate, make a bridge appear), **teleport** the player, set a **checkpoint**, go to another **scene**, play a **sound**, change the **music**, add **score** or **lives**, **hurt** the player, or **clear** the stage. Dotted lines in the viewport link a trigger to the entities it affects.
+
+**Scene settings:** camera mode (*follow* with L1/R1 rotation, *fixed*, *side-scroller* where the player moves only left and right, or *top-down*), **fog** (colour, start and end; faces past the end aren't drawn), a **time limit**, background **music**, lighting and death height.
+
+**Game settings:** title, lives, **title music**, and which sound each game event plays (jump, coin, gem, hurt, stomp, spring, key, door, checkpoint, clear, menu select, message, extra life). New projects use a built-in set of sound effects until you change one.
+
+**Player feel:** the jump height depends on how long ✕ is held. A jump still works for a few frames after walking off a ledge ("coyote time"), and a press just before landing is remembered.
+
+Scenes play in order. The built game has a title screen, a HUD (score, coins, gems, keys, timer), a pause menu (resume, restart stage, quit), fades between screens, lives, stage-clear, win and game-over screens.
+
+## Scripting (PSXScript)
+
+Like GDScript in Godot or C# scripts in Unity, any object can carry a **script** that gives it custom behaviour. Scripts are written in **PSXScript**, a small Python/GDScript-style language. It compiles to compact bytecode, and a tiny virtual machine runs that bytecode **on the PS1** (in `runtime/engine.c`). The same VM, ported to JavaScript, runs it in Play mode, so what you test is what the console does.
+
+- **Scripts tab** (left panel): create, rename and delete scripts. Click one to open it.
+- **Script editor** (a tab next to the scene view): syntax highlighting, auto-indent, Tab/Shift+Tab to indent and dedent, Ctrl+/ to comment lines. Errors are checked as you type and shown in the gutter and the error list. The **API** panel lists every callback, function and property; click an item to insert it. **Reference** opens the language summary.
+- **Inspector → Script:** attach a script to the selected objects. Its `export var` values appear as fields you can set per object, and ↺ resets one to the script's default.
+- **Console** (status bar): `print()` output and runtime errors from Play mode. Click an error to jump to its line. On the PS1, `print()` goes to the TTY/debug console.
+- Open the **scripting_demo** project for working examples: a pickup, an orbiting planet with moons, a switch that opens a gate, and a guard that chases you.
+- Play is blocked while a script has compile errors. A script that hits a runtime error (such as an endless loop) stops for that object, and the game keeps running.
+
+```python
+# coin.psx
+export var spin = 4          # export: editable per object in the Inspector
+export var points = 10
+var t = 0                    # per-object state
+
+func _process():             # every frame
+    t += 1
+    ry += spin
+    y = start_y + sin(t * 4) * 16 / ONE
+
+func _on_enter(other):       # the player touched this object
+    score += points
+    play_sound("coin")
+    message("GOT ONE!")
+    destroy(self)
+```
+
+**Callbacks:** `_ready()` runs once at stage start, `_process()` runs every frame, and `_on_enter(other)`, `_on_exit(other)` and `_on_interact(other)` (✕ pressed while touching) run on player contact. Scripts run alongside the object's behaviour, so a `static` object is a blank slate.
+
+**Language:** whole numbers only (32-bit). Use `var` and `export var` (object variables), `func`, and locals with `var` inside functions. Control flow: `if`/`elif`/`else`, `while`, `for i in range(n)` or `range(a, b)`, `break`, `continue`, `return` and `pass`. Operators: `+ - * / %` (integer; dividing by 0 gives 0), comparisons, `and or not`, and `& | ^ << >> ~`. `self` is this object and `player` is the player. `find("Name")` returns another object, `null` (−1) means none, and `obj.x` reads or writes its properties.
+
+**Properties** (editor axes, Y up, angles in degrees): `x y z rx ry rz active visible vel_y`, plus read-only `grounded start_x start_y start_z`. **Game values:** `score coins lives keys gems time_left`, plus read-only `frame scene`.
+
+**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
+
+**Limits:** each callback may run 20,000 instructions per frame, with 16 nested calls, 128 object variables and 64 locals per script, and 4,096 script variables per scene. The compiler is `exporter/psxscript.py`; run `python3 exporter/psxscript.py file.psx` to compile one from the command line.
+
+## Scene tree (parent / child)
+
+Objects can be **children** of other objects, like nodes in Godot or the Unity hierarchy. Drag an object onto another in the entity list to parent it, or onto empty space to make it top level again. You can also pick a **Parent** in the Inspector. Children follow their parent as it moves **and turns**: in the editor when you drag, nudge or rotate, and in Play mode and on the PS1 when a behaviour or script moves the parent. Ride a platform, orbit a planet, or carry a lantern. A child keeps its own behaviour or script, which moves it relative to where the parent puts it. Positions in the project stay in world space, so reparenting never moves anything. Renaming a parent updates its children, deleting one moves its children up a level, and the ▾ arrows fold branches away. The Problems panel flags parent loops and missing parents.
+
+## Building real PS1 games
+
+PSXForge uses [PSn00bSDK](https://github.com/Lameguy64/PSn00bSDK), the open-source PS1 SDK.
+
+**Linux (Debian/Ubuntu):**
+
+```bash
+./tools/setup_sdk_linux.sh        # installs the MIPS cross-compiler, builds PSn00bSDK into ./sdk
+python3 editor/server.py          # the editor auto-detects ./sdk
+```
+
+**Windows/macOS/other:** install PSn00bSDK and its `mipsel-none-elf` toolchain by following the
+[official instructions](https://github.com/Lameguy64/PSn00bSDK/blob/master/doc/installation.md).
+Then run the server and point it at the SDK:
+
+```bash
+python3 editor/server.py --sdk "C:/Program Files/PSn00bSDK"     # or set PSN00BSDK_LIBS
+```
+
+**Build & Run:** with an emulator available, the **Build & Run** button compiles the disc and opens it straight away. DuckStation, PCSX-Redux and Mednafen are found automatically if they're on your PATH. Otherwise pass a command, with `{file}` standing for the `.cue`:
+
+```bash
+python3 editor/server.py --emulator "/Applications/DuckStation.app/Contents/MacOS/DuckStation {file}" --save-config
+```
+
+`--save-config` stores `--sdk`, `--target` and `--emulator` in `psxforge.config.json`, so next time `python3 editor/server.py` is enough.
+For safety, the emulator command can only be set from the command line or that file, never from the browser.
+
+**Command-line build without the GUI:**
+
+```bash
+python3 exporter/export.py projects/demo/project.json builds/demo --build
+```
+
+A prebuilt copy of the demo is in `dist/gem_quest/` (`demo.cue` + `demo.bin`, or `demo.exe`).
+It was compiled with PSn00bSDK and Ubuntu's `mipsel-linux-gnu` GCC 12. It has not yet been boot-tested in an emulator or on hardware.
+
+### Running the result
+
+- **Emulators:** open the `.cue` (or the `.exe`) in [DuckStation](https://github.com/stenzek/duckstation) or [PCSX-Redux](https://github.com/grumpycoders/pcsx-redux).
+- **Real hardware:** burn the `.bin`/`.cue` to a CD-R. The console needs a way to boot unlicensed discs, such as a modchip or a softmod like FreePSXBoot or Unirom. You can also send the `.exe` over a serial cable with Unirom/NOTPSXSerial. Some PAL and Japanese consoles also need license data in the image. See the comment in the generated `iso.xml`.
+
+## Project layout
+
+```
+editor/server.py        local web server: save/load, export, build, downloads (Python stdlib only)
+editor/static/          the GUI (no build step, no dependencies)
+  js/render.js          PS1-accurate software renderer
+  js/game.js            play-mode simulation, a line-by-line port of runtime/engine.c
+  js/compile.js         editor → engine-space conversion (mirrors the exporter exactly)
+  js/geometry.js        primitives, OBJ import, demo project
+  js/texture.js         image → 4bpp/16-colour texture quantiser
+  js/validate.js        Problems-panel checks and unused-asset cleanup
+  js/audio.js           sound synthesizer (same as the exporter's), WebAudio playback, audio import
+  js/vm.js              PSXScript virtual machine and scene-tree update (port of the C runtime's)
+  js/scripting.js       script editor widget, highlighting, compiler client
+  default_sounds.json   the built-in sound effects
+exporter/psxscript.py   PSXScript compiler (source → bytecode), also served to the editor
+exporter/export.py      project.json → scene_data.c (incl. SPU ADPCM-encoded sounds), CMakeLists.txt, iso.xml, system.cnf
+runtime/engine.c/.h     the PS1 engine: GTE transform, lighting and fog, GPU ordering tables, SPU audio, pad input,
+                        physics, behaviours, trigger actions, script VM, scene tree, HUD, pause menu, game states
+projects/<name>/        saved projects (project.json)
+builds/<name>/          generated C projects and build output
+```
+
+**Coordinates:** the editor is right-handed with Y up, and characters face −Z. The PS1 engine uses GTE space: Y down, angles in 4096 units per turn. The exporter converts between them with a 180° rotation about X, so models are never mirrored.
+
+## PS1 limits to keep in mind
+
+- About 1,500 visible triangles per frame at 60 fps. The status bar turns red above that.
+- Textures are 4bpp with 16 colours, up to 256×256, at most 10 per game. You can make palette index 0 transparent.
+- Collisions use axis-aligned boxes (shown as a yellow wireframe). Ramps collide as boxes.
+- The PS1 has no depth buffer, so polygons are depth-sorted. Mark flat ground meshes as **Floor layer**, which built-in ground planes are by default, so objects on them are never cut off.
+- Triangles crossing the camera's near plane are dropped on hardware. Large surfaces should be subdivided, which the Ground primitive is. Tick **PS1-accurate clipping** to see this in the editor.
+- Up to 256 entities per scene.
+- Sounds live in the SPU's 512 KB of RAM (about 504 KB usable), ADPCM-compressed to roughly 3.5:1. Synthesized sounds use 11 kHz and imported audio up to 22 kHz, so a minute of imported music won't fit; keep music to short loops.
+
+## Extending
+
+Most custom gameplay can now be written as a **script** without touching the engine. To add a script **function**, add it to `BUILTINS` in `psxscript.py` (name → id, argument count, doc) and implement the id in `builtin()` in both `engine.c` and `vm.js`. New properties go in `PROPS` and in `prop_get`/`prop_set` (C) and `propGet`/`propSet` (JS).
+
+New behaviours go in two places that mirror each other:
+
+- `runtime/engine.c`: `update_entities()` and `update_player()`
+- `editor/static/js/game.js`
+
+Then add a name to `BEHAVIORS` in `exporter/export.py`, `compile.js` and the enum in `engine.h`, and add inspector fields in `editor.js`.
+
+New trigger actions are added the same way: `ACT_*` in `engine.h` and `run_actions()` in `engine.c`, `ACTIONS` in `export.py` (`export_actions`) and `compile.js` (`compileActions`), `runActions()` in `game.js`, and the action editor in `editor.js`.
+
+Ideas for the roadmap: CD-DA/XA streamed music, gouraud vertex colours, memory-card saves, and sloped collision.

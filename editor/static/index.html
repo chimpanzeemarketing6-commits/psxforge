@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PSXForge — PS1 Game Editor</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="logo"><span class="sq s1"></span><span class="sq s2"></span><span class="sq s3"></span><span class="sq s4"></span><b>PSXForge</b></div>
+  <div class="group">
+    <select id="projectSelect" title="Open project"></select>
+    <button id="btnNew" title="New project">New</button>
+    <button id="btnSave" title="Save (Ctrl+S)">Save</button>
+    <button id="btnSaveAs" title="Save a copy under a new name">Save As</button>
+    <button id="btnDownload" title="Download the project file (backup / share)">⤓</button>
+    <label class="filebtn" title="Import a project file">⤒<input type="file" id="importFile" accept=".json" hidden></label>
+    <button id="btnUndo" title="Undo (Ctrl+Z)">Undo</button>
+    <button id="btnRedo" title="Redo (Ctrl+Y)">Redo</button>
+  </div>
+  <div class="group">
+    <button id="btnPlay" class="accent" title="Test the game in the editor (P)">▶ Play</button>
+    <button id="btnBuild" class="accent2" title="Compile a real PS1 executable and CD image">Build PS1 Disc</button>
+    <button id="btnBuildRun" class="accent2" hidden>Build &amp; Run</button>
+    <button id="btnExport" title="Generate the C project without compiling">Export C</button>
+  </div>
+  <div id="sdkStatus" class="status"></div>
+  <button id="btnHelp" title="Keyboard shortcuts (? or F1)">?</button>
+</header>
+
+<main>
+  <aside id="left">
+    <div class="tabs">
+      <button data-tab="scene" class="active">Scene</button>
+      <button data-tab="assets">Assets</button>
+      <button data-tab="audio">Audio</button>
+      <button data-tab="scripts">Scripts</button>
+    </div>
+    <section id="tab-scene" class="tab active">
+      <div class="panel-head">
+        <select id="sceneSelect"></select>
+        <button id="btnAddScene" title="Add scene">+</button>
+        <button id="btnSceneSettings" title="Scene settings">⚙</button>
+      </div>
+      <div class="sub">Add to scene</div>
+      <div id="addButtons" class="btngrid"></div>
+      <div class="sub">Entities</div>
+      <input type="text" id="entityFilter" placeholder="Filter by name or behaviour…" class="filter">
+      <ul id="entityList" class="list"></ul>
+    </section>
+    <section id="tab-assets" class="tab">
+      <div class="sub">Meshes</div>
+      <div class="btngrid" id="primButtons"></div>
+      <label class="filebtn">Import .OBJ<input type="file" id="objFile" accept=".obj" hidden></label>
+      <ul id="meshList" class="list"></ul>
+      <div class="sub">Textures (4bpp, 16 colours, max 10)</div>
+      <div class="btngrid">
+        <label class="filebtn">Import image<input type="file" id="imgFile" accept="image/*" hidden></label>
+        <button data-proc="checker">Checker</button><button data-proc="brick">Brick</button><button data-proc="grass">Grass</button><button data-proc="crate">Crate</button>
+      </div>
+      <ul id="textureList" class="list"></ul>
+      <button id="btnCleanAssets" class="wide" title="Delete meshes and textures no entity uses">Remove unused assets</button>
+    </section>
+    <section id="tab-audio" class="tab">
+      <div class="sub">Sounds (SPU ADPCM)</div>
+      <div id="spuMeter" class="meter"></div>
+      <div class="btngrid">
+        <button id="btnAddSfx" title="New synthesized sound effect">+ Effect</button>
+        <button id="btnAddMelody" title="New synthesized melody / music loop">+ Melody</button>
+        <label class="filebtn" title="WAV, OGG or MP3; converted to mono">Import audio<input type="file" id="audioFile" accept="audio/*,.wav,.ogg,.mp3" hidden></label>
+        <button id="btnMute" title="Mute sounds in play mode">Mute play</button>
+      </div>
+      <ul id="soundList" class="list"></ul>
+      <div class="help">Game events (jump, coin…) pick their sound in Game settings. Music and title music loop on their own SPU voice.</div>
+    </section>
+    <section id="tab-scripts" class="tab">
+      <div class="sub">Scripts (PSXScript)</div>
+      <div class="btngrid">
+        <button id="btnNewScript" title="Create a new script">+ New script</button>
+        <button id="btnScriptRef" title="Language reference">Reference</button>
+      </div>
+      <ul id="scriptList" class="list"></ul>
+      <div class="help">Scripts give objects custom behaviour, like GDScript or C# scripts in other engines. Attach one in the Inspector; it runs both here in Play mode and on the real PS1.</div>
+    </section>
+    <div class="foot">
+      <button id="btnGameSettings">Game settings</button>
+    </div>
+  </aside>
+
+  <section id="center">
+    <div id="centerTabs"></div>
+    <div id="scriptPane" hidden>
+      <div class="scripthead">
+        <b id="scriptTitle"></b>
+        <span id="scriptStatus" class="dim"></span>
+        <span class="grow"></span>
+        <button id="btnScriptRename">Rename</button>
+        <button id="btnScriptRefToggle" title="Show / hide the API list">API</button>
+      </div>
+      <div class="scriptbody">
+        <div id="codeHost"></div>
+        <div id="apiPanel"></div>
+      </div>
+      <ul id="scriptErrors"></ul>
+    </div>
+    <div id="viewportWrap">
+      <canvas id="view"></canvas>
+      <canvas id="overlay"></canvas>
+      <div id="playBanner" hidden>PLAY MODE — Arrows/WASD move · Space ✕ · K ○ · U □ · I △ · Q/E L1/R1 · Z/C L2/R2 · Enter start · Esc stop</div>
+    </div>
+    <div id="statusbar">
+      <button id="btnProblems" class="good">✔ No problems</button>
+      <button id="btnConsole" title="Script output">Console</button>
+      <span id="stats"></span>
+      <span class="hint">Click select · Drag move (Shift = up/down) · Right-drag orbit · Middle-drag pan · Wheel zoom · Press ? for all shortcuts</span>
+      <label>Snap <select id="snapSize"><option value="0">off</option><option>8</option><option>16</option><option>32</option><option>64</option><option>128</option></select></label>
+      <label><input type="checkbox" id="accurate"> PS1-accurate clipping</label>
+    </div>
+    <div id="problemsPanel" hidden>
+      <div class="loghead"><b>Problems</b><span class="dim">click one to jump to it</span><button id="btnCloseProblems">✕</button></div>
+      <ul id="problemList"></ul>
+    </div>
+    <div id="consolePanel" hidden>
+      <div class="loghead"><b>Console</b><span class="dim">print() output and script errors from Play mode</span><button id="btnClearConsole" class="mini">Clear</button><button id="btnCloseConsole">✕</button></div>
+      <pre id="console"></pre>
+    </div>
+    <div id="logPanel" hidden>
+      <div class="loghead"><b>Build output</b><span id="downloads"></span><button id="btnCloseLog">✕</button></div>
+      <pre id="log"></pre>
+    </div>
+  </section>
+
+  <aside id="right">
+    <div id="inspector"></div>
+  </aside>
+</main>
+
+<div id="modal" hidden><div class="box"><div id="modalBody"></div></div></div>
+<script type="module" src="js/editor.js"></script>
+</body>
+</html>

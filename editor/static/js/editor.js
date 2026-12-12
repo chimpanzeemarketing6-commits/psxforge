@@ -1,0 +1,1777 @@
+// PSXForge editor - main UI.
+import { PS1Renderer, W, H, GEOM_SCREEN, NEAR_Z } from "./render.js";
+import { compileMesh, compileScene, sceneTree, MAX_DEPTH, compileTexture, toEngine, fromEngine, BEHAVIORS, B, A, FLAG_HIDDEN, ACTIONS, CAM_MODES, SFX_EVENTS, soundIndex } from "./compile.js";
+import { AudioPlayer, loadDefaultSounds, defaultSounds, resolveSounds, sfxIndices, soundBytes, importAudioFile, SPU_RAM, WAVES } from "./audio.js";
+import { PRIMITIVES, parseOBJ, demoProject, newEntity, newScene, defaultParams, proceduralTexture, makePlane, makeHero, makeFlag } from "./geometry.js";
+import { Game } from "./game.js";
+import { prepareScript } from "./vm.js";
+import { loadReference, reference, compileScripts, CodeEditor, SCRIPT_TEMPLATE } from "./scripting.js";
+import { imageToTexture, textureToCanvas } from "./texture.js";
+import { validateProject, removeUnusedAssets } from "./validate.js";
+
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "class") e.className = v;
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k != null) e.append(k instanceof Node ? k : document.createTextNode(k));
+  return e;
+};
+const hex = c => "#" + (c || [0, 0, 0]).map(x => Math.max(0, Math.min(255, x | 0)).toString(16).padStart(2, "0")).join("");
+const unhex = h => [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16));
+
+const BEH_INFO = {
+  static: ["Scenery. Tick 'Solid' to stand on it / bump into it.", "#8b90a0"],
+  player: ["The player. D-pad/stick moves, X jumps, L1/R1 turn the camera.", "#4f8cff"],
+  spinner: ["Decoration that spins.", "#d07ad6"],
+  collect: ["Pickup. Collect them all to open the goal.", "#ffd23a"],
+  patrol: ["Enemy that moves back and forth along Offset. Hurts on touch.", "#e05a5a"],
+  goal: ["Level exit. Opens when every pickup is collected (or always, if ticked).", "#5ec27a"],
+  mover: ["Moving platform along Offset. The player rides it.", "#e0a63a"],
+  hazard: ["Hurts the player on touch (spikes, lava...).", "#ff7a3a"],
+  checkpoint: ["Touch it to make it the respawn point.", "#3ac8ff"],
+  spring: ["Solid. Launches the player upward when they land on it.", "#ff5a8a"],
+  key: ["Pickup. Opens doors with the same key number.", "#ffc828"],
+  door: ["Solid until the player touches it while holding the matching key.", "#a0683a"],
+  trigger: ["Runs its actions when the player enters (or presses X inside, for switches). Can show messages, open things, teleport, play sounds…", "#9a7aff"],
+  chaser: ["Enemy that chases the player when within range. Tick 'Stompable' to let the player jump on it.", "#ff4a9a"],
+  falling: ["Platform that shakes and falls shortly after the player stands on it, then comes back.", "#c09a6a"],
+  coin: ["Coin: score, and every 100 coins gives an extra life.", "#ffe060"],
+};
+const KEY_COLORS = ["1 (gold)", "2 (red)", "3 (blue)", "4 (green)", "5 (purple)", "6 (white)", "7 (black)", "8 (pink)"];
+const ACTION_HELP = {
+  message: "Show a text box", enable: "Make an entity appear / work", disable: "Remove an entity (opens a gate…)",
+  toggle: "Flip an entity on/off", teleport: "Move the player", scene: "Go to another scene", sound: "Play a sound",
+  checkpoint: "Set the respawn point", score: "Add points", life: "Add lives", hurt: "Hurt the player",
+  clear: "Finish the stage", music: "Change the music",
+};
+
+// ------------------------------------------------------------------ state --
+const S = {
+  name: null, project: null, scene: 0,
+  sel: { kind: "game", idx: -1 }, multi: new Set(), problems: [],
+  undo: [], redo: [], dirty: false,
+  meshC: [], texC: [], assetsVersion: 0, compiledVersion: -1,
+  cam: { target: [0, 0, 0], yaw: 0.6, pitch: 0.55, dist: 1400 },
+  game: null, keys: {}, needsRender: true,
+  openScripts: [], centerTab: null, scriptRes: new Map(), scriptVars: new Map(), collapsed: new Set(), consoleCount: 0,
+};
+const renderer = new PS1Renderer($("#view"));
+const overlay = $("#overlay"), octx = overlay.getContext("2d");
+
+function toast(msg, ms = 2200) {
+  let t = $("#toast");
+  if (!t) { t = el("div", { id: "toast" }); document.body.append(t); }
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(t._h); t._h = setTimeout(() => t.hidden = true, ms);
+}
+
+// ------------------------------------------------------------ undo / dirty --
+function snapshot() { return JSON.stringify(S.project); }
+function mutate(fn, { assets = false, rebuild = true } = {}) {
+  S.undo.push(snapshot());
+  if (S.undo.length > 120) S.undo.shift();
+  S.redo.length = 0;
+  fn();
+  changed({ assets, rebuild });
+}
+function changed({ assets = false, rebuild = true } = {}) {
+  S.dirty = true;
+  if (assets) S.assetsVersion++;
+  S.needsRender = true;
+  if (rebuild) refreshUI();
+  updateTitle();
+  scheduleAutosave();
+}
+let autosaveTimer = null;
+function scheduleAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(() => {
+    if (!S.dirty || !S.name) return;
+    try { localStorage.setItem("psxforge.autosave." + S.name, JSON.stringify({ t: Date.now(), project: S.project })); }
+    catch { /* storage full: ignore */ }
+  }, 800);
+}
+function undo() {
+  if (!S.undo.length) return;
+  S.redo.push(snapshot());
+  S.project = JSON.parse(S.undo.pop());
+  fixSelection(); changed({ assets: true });
+}
+function redo() {
+  if (!S.redo.length) return;
+  S.undo.push(snapshot());
+  S.project = JSON.parse(S.redo.pop());
+  fixSelection(); changed({ assets: true });
+}
+function updateTitle() { document.title = `${S.dirty ? "• " : ""}${S.name || "PSXForge"} — PSXForge`; }
+
+const scene = () => S.project.scenes[S.scene];
+function fixSelection() {
+  if (S.scene >= S.project.scenes.length) S.scene = S.project.scenes.length - 1;
+  const lim = { entity: scene().entities.length, mesh: S.project.meshes.length, texture: S.project.textures.length, sound: resolveSounds(S.project).sounds.length };
+  if (S.sel.kind in lim && S.sel.idx >= lim[S.sel.kind]) S.sel = { kind: "scene", idx: -1 };
+  if (S.sel.kind !== "entity") S.multi.clear();
+  for (const i of [...S.multi]) if (i >= lim.entity || i === S.sel.idx) S.multi.delete(i);
+}
+// All selected entity indices, primary first.
+const selEnts = () => S.sel.kind === "entity" ? [S.sel.idx, ...[...S.multi].filter(i => i !== S.sel.idx)] : [];
+const isSel = i => S.sel.kind === "entity" && (S.sel.idx === i || S.multi.has(i));
+const snapSize = () => +($("#snapSize")?.value || 0) || 1;
+const snapV = v => Math.round(v / snapSize()) * snapSize();
+
+// ------------------------------------------------------------------ server --
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function refreshProjectList() {
+  const names = await api("/api/projects");
+  const sel = $("#projectSelect");
+  sel.innerHTML = "";
+  for (const n of names) sel.append(el("option", { value: n, selected: n === S.name }, n));
+  return names;
+}
+
+async function openProject(name) {
+  if (S.dirty && !confirm("Discard unsaved changes?")) { $("#projectSelect").value = S.name; return; }
+  S.project = await api("/api/project/" + encodeURIComponent(name));
+  const auto = JSON.parse(localStorage.getItem("psxforge.autosave." + name) || "null");
+  let recovered = false;
+  if (auto && confirm(`"${name}" has unsaved changes from ${new Date(auto.t).toLocaleString()} (autosave). Recover them?`)) {
+    S.project = auto.project; recovered = true;
+  } else localStorage.removeItem("psxforge.autosave." + name);
+  S.name = name; S.scene = 0; S.sel = { kind: "game", idx: -1 };
+  S.undo = []; S.redo = []; S.dirty = recovered; S.assetsVersion++; S.multi.clear();
+  resetScriptUI();
+  localStorage.setItem("psxforge.last", name);
+  frameScene();
+  refreshUI(); updateTitle();
+}
+
+async function saveProject() {
+  await api("/api/project/" + encodeURIComponent(S.name), S.project);
+  S.dirty = false; updateTitle();
+  localStorage.removeItem("psxforge.autosave." + S.name);
+  toast("Saved " + S.name);
+}
+
+function starterProject(name) {
+  const s = newScene("STAGE 1");
+  const p = { name, title: name.toUpperCase().slice(0, 24), subtitle: "MADE WITH PSXFORGE", lives: 3, titleBg: [20, 10, 40],
+    textures: [], meshes: [makePlane("Ground", 2048, 2048, 16), makeHero("Hero"), makeFlag("Goal Flag")], scenes: [s] };
+  s.entities = [
+    newEntity("Ground", 0, "static", [0, 0, 0]),
+    newEntity("Player", 1, "player", [0, 0, 600]),
+    newEntity("Goal", 2, "goal", [0, 0, -600]),
+  ];
+  return p;
+}
+
+async function newProject() {
+  const name = prompt("Project name (letters, numbers, - and _):", "mygame");
+  if (!name) return;
+  if (!/^[A-Za-z0-9_\- ]{1,48}$/.test(name)) return alert("Invalid name");
+  if (S.dirty && !confirm("Discard unsaved changes?")) return;
+  S.project = starterProject(name);
+  S.name = name; S.scene = 0; S.sel = { kind: "game", idx: -1 }; S.undo = []; S.redo = [];
+  S.assetsVersion++; resetScriptUI();
+  await saveProject();
+  await refreshProjectList();
+  frameScene(); refreshUI();
+}
+
+// --------------------------------------------------------------- compiling --
+function ensureCompiled() {
+  if (S.compiledVersion === S.assetsVersion) return;
+  const p = S.project;
+  S.texC = p.textures.map(compileTexture);
+  S.meshC = p.meshes.map(m => compileMesh(m, p.textures));
+  S.compiledVersion = S.assetsVersion;
+}
+
+// ----------------------------------------------------------------- camera --
+function camEye() {
+  const c = S.cam, cp = Math.cos(c.pitch);
+  return [c.target[0] - Math.sin(c.yaw) * cp * c.dist, c.target[1] - Math.sin(c.pitch) * c.dist, c.target[2] - Math.cos(c.yaw) * cp * c.dist];
+}
+function frameScene() {
+  const ents = scene().entities;
+  if (!ents.length) { S.cam.target = [0, 0, 0]; return; }
+  const ps = ents.map(e => toEngine(e.pos));
+  const c = [0, 1, 2].map(i => ps.reduce((a, p) => a + p[i], 0) / ps.length);
+  const r = Math.max(400, ...ps.map(p => Math.hypot(p[0] - c[0], p[2] - c[2])));
+  S.cam.target = c; S.cam.dist = Math.min(6000, r * 2.2); S.needsRender = true;
+}
+function focusSelected() {
+  if (S.sel.kind !== "entity") return frameScene();
+  const ps = selEnts().map(i => toEngine(scene().entities[i].pos));
+  const c = [0, 1, 2].map(k => ps.reduce((a, p) => a + p[k], 0) / ps.length);
+  const r = Math.max(0, ...ps.map(p => Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2])));
+  S.cam.target = c; S.cam.dist = Math.max(600, r * 2.5); S.needsRender = true;
+}
+
+// ---------------------------------------------------------------- viewport --
+function layoutViewport() {
+  const wrap = $("#viewportWrap"), r = wrap.getBoundingClientRect();
+  const scale = Math.min(r.width / W, r.height / H);
+  const w = Math.floor(W * scale), h = Math.floor(H * scale);
+  for (const c of [renderer.canvas, overlay]) {
+    c.style.width = w + "px"; c.style.height = h + "px";
+    c.style.left = Math.floor((r.width - w) / 2) + "px"; c.style.top = Math.floor((r.height - h) / 2) + "px";
+  }
+  const dpr = window.devicePixelRatio || 1;
+  overlay.width = Math.round(w * dpr); overlay.height = Math.round(h * dpr);
+  S.needsRender = true;
+}
+function mouseToInternal(ev) {
+  const r = renderer.canvas.getBoundingClientRect();
+  return [(ev.clientX - r.left) * W / r.width, (ev.clientY - r.top) * H / r.height];
+}
+
+function renderEditor() {
+  ensureCompiled();
+  const sc = scene(), csc = compileScene(sc, S.project.meshes, resolveSounds(S.project).sounds, S.project.scenes.length);
+  renderer.accurate = $("#accurate").checked;
+  renderer.lookAt(camEye(), S.cam.target);
+  renderer.begin();
+  csc.ents.forEach((d, i) => {
+    if (d.mesh < 0 || d.mesh >= S.meshC.length || sc.entities[i].editorHidden) return;
+    const m = S.meshC[d.mesh];
+    const tint = isSel(i) ? (i === S.sel.idx ? [255, 230, 120] : [255, 190, 90]) : null;
+    renderer.drawMesh(m, { ...d }, csc, m.texture >= 0 ? S.texC[m.texture] : null, i, tint);
+  });
+  renderer.end(csc.fog_on ? csc.fog : csc.bg);
+  drawOverlay(csc);
+  const tris = renderer.stats.drawn;
+  $("#stats").textContent = `${tris} tris drawn · ${csc.ents.length} entities · ${S.project.meshes.length} meshes · ${S.project.textures.length}/10 textures`;
+  $("#stats").style.color = tris > 1500 ? "var(--red)" : "";
+  const n = selEnts().length;
+  if (n > 1) $("#stats").textContent += ` · ${n} selected`;
+}
+
+function projectPt(p) {
+  const c = renderer.toCam(p);
+  if (c[2] < NEAR_Z) return null;
+  const s = renderer.project(c), k = overlay.width / W;
+  return [s[0] * k, s[1] * k];
+}
+function line3(a, b, steps = 1) {
+  let prev = null;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps, p = projectPt([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
+    if (p && prev) { octx.moveTo(prev[0], prev[1]); octx.lineTo(p[0], p[1]); }
+    prev = p;
+  }
+}
+function wireBox(lo, hi) {
+  const [x0, y0, z0] = lo, [x1, y1, z1] = hi;
+  const c = [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]];
+  for (const [a, b] of [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]]) line3(c[a], c[b], 4);
+}
+
+function drawOverlay(csc) {
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  const dpr = overlay.width / W;
+  // grid on y = 0
+  octx.lineWidth = 1;
+  octx.strokeStyle = "rgba(255,255,255,0.10)";
+  octx.beginPath();
+  for (let i = -2048; i <= 2048; i += 128) { line3([i, 0, -2048], [i, 0, 2048], 24); line3([-2048, 0, i], [2048, 0, i], 24); }
+  octx.stroke();
+  octx.strokeStyle = "rgba(255,80,80,0.5)"; octx.beginPath(); line3([-2048, 0, 0], [2048, 0, 0], 24); octx.stroke();
+  octx.strokeStyle = "rgba(80,140,255,0.5)"; octx.beginPath(); line3([0, 0, -2048], [0, 0, 2048], 24); octx.stroke();
+
+  csc.ents.forEach((d, i) => {
+    if (scene().entities[i].editorHidden) return;
+    const sel = isSel(i);
+    const box = (dx = 0, dy = 0, dz = 0) => wireBox([d.x + d.bx - d.hx + dx, d.y + d.by - d.hy + dy, d.z + d.bz - d.hz + dz], [d.x + d.bx + d.hx + dx, d.y + d.by + d.hy + dy, d.z + d.bz + d.hz + dz]);
+    if (sel || d.mesh < 0) {
+      octx.strokeStyle = sel ? "#ffd23a" : "#5ad1e0"; octx.lineWidth = sel ? 1.5 * dpr / 2 : 1;
+      octx.beginPath(); box(); octx.stroke();
+    }
+    if ((d.behavior === B.PATROL || d.behavior === B.MOVER) && (d.p[0] || d.p[1] || d.p[2])) {
+      octx.strokeStyle = sel ? "rgba(255,210,58,.8)" : "rgba(224,166,58,.45)"; octx.setLineDash([4, 4]);
+      octx.beginPath(); line3([d.x, d.y, d.z], [d.x + d.p[0], d.y + d.p[1], d.z + d.p[2]], 8);
+      if (sel) box(d.p[0], d.p[1], d.p[2]);
+      octx.stroke(); octx.setLineDash([]);
+    }
+    if (d.behavior === B.TRIGGER) {
+      const acts = csc.actions.slice(d.p[0], d.p[0] + d.p[1]);
+      octx.strokeStyle = sel ? "rgba(190,160,255,.9)" : "rgba(154,122,255,.4)"; octx.setLineDash([3, 5]);
+      octx.beginPath();
+      for (const a of acts) {
+        if (a.target >= 0 && a.target < csc.ents.length) { const t = csc.ents[a.target]; line3([d.x, d.y + d.by, d.z], [t.x, t.y + t.by, t.z], 8); }
+        if (a.type === A.TELEPORT || a.type === A.CHECKPOINT) line3([d.x, d.y + d.by, d.z], [a.a, a.b, a.c], 8);
+      }
+      octx.stroke(); octx.setLineDash([]);
+    }
+    if (d.behavior === B.PLAYER) {
+      const p = projectPt([d.x, d.y - 100, d.z]);
+      if (p) { octx.fillStyle = "#4f8cff"; octx.font = `${6 * dpr}px monospace`; octx.textAlign = "center"; octx.fillText("PLAYER", p[0], p[1]); }
+    }
+  });
+}
+
+// hud: { texts: [{x, y, s}], fade } in PS1 pixels (8x8 debug font)
+function drawHUD(hud) {
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  const k = overlay.width / W;
+  octx.font = `bold ${8 * k}px ui-monospace, monospace`;
+  octx.textAlign = "left"; octx.textBaseline = "top";
+  octx.globalAlpha = 1 - Math.min(255, hud.fade || 0) / 255;
+  for (const t of hud.texts) t.s.split("\n").forEach((l, i) => {
+    octx.fillStyle = "#000"; octx.fillText(l, (t.x + 1) * k, (t.y + 1 + i * 8) * k);
+    octx.fillStyle = "#e8e8e8"; octx.fillText(l, t.x * k, (t.y + i * 8) * k);
+  });
+  octx.globalAlpha = 1;
+}
+
+// ------------------------------------------------------------------- input --
+let drag = null;
+$("#viewportWrap").addEventListener("contextmenu", e => e.preventDefault());
+$("#viewportWrap").addEventListener("mousedown", ev => {
+  if (S.game) return;
+  const [sx, sy] = mouseToInternal(ev);
+  if (ev.button === 2 || (ev.button === 0 && ev.altKey)) drag = { mode: "orbit", x: ev.clientX, y: ev.clientY };
+  else if (ev.button === 1) { drag = { mode: "pan", x: ev.clientX, y: ev.clientY }; ev.preventDefault(); }
+  else if (ev.button === 0) {
+    let hit = renderer.pick(sx, sy);
+    if (hit < 0) hit = pickBoxes(sx, sy);
+    if (hit >= 0 && scene().entities[hit]?.locked) hit = -1;
+    if (hit >= 0 && (ev.ctrlKey || ev.metaKey)) { select("entity", hit, true); return; }
+    if (hit >= 0) {
+      if (!isSel(hit)) select("entity", hit);
+      else if (S.sel.idx !== hit) { S.multi.add(S.sel.idx); S.multi.delete(hit); S.sel.idx = hit; refreshUI(); }
+      const e = scene().entities[hit], ep = toEngine(e.pos);
+      const ray = renderer.ray(sx, sy), hp = rayPlaneY(ray, ep[1]);
+      const starts = withChildren(selEnts()).map(i => [i, scene().entities[i].pos.slice()]);
+      drag = { mode: "move", idx: hit, start: e.pos.slice(), starts, hp, planeY: ep[1], x: ev.clientX, y: ev.clientY, moved: false, snap0: snapshot() };
+    } else { if (!(ev.ctrlKey || ev.metaKey)) select("scene", -1); drag = { mode: "orbit", x: ev.clientX, y: ev.clientY }; }
+  }
+});
+window.addEventListener("mousemove", ev => {
+  if (!drag) return;
+  const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+  if (drag.mode === "orbit") {
+    S.cam.yaw += dx * 0.008; S.cam.pitch = Math.max(-1.2, Math.min(1.45, S.cam.pitch + dy * 0.008));
+    drag.x = ev.clientX; drag.y = ev.clientY;
+  } else if (drag.mode === "pan") {
+    const k = S.cam.dist / GEOM_SCREEN * W / renderer.canvas.getBoundingClientRect().width, v = renderer.view;
+    for (let i = 0; i < 3; i++) S.cam.target[i] -= v[0][i] * dx * k + v[1][i] * dy * k;
+    drag.x = ev.clientX; drag.y = ev.clientY;
+  } else if (drag.mode === "move") {
+    if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+    if (!drag.moved) return;
+    // Snap the dragged (primary) entity, then move the rest by the same amount.
+    let np = drag.start;
+    if (ev.shiftKey) {
+      const k = Math.hypot(...renderer.toCam(toEngine(drag.start))) / GEOM_SCREEN * W / renderer.canvas.getBoundingClientRect().width;
+      np = [drag.start[0], snapV(drag.start[1] - dy * k), drag.start[2]];
+    } else {
+      const [sx, sy] = mouseToInternal(ev), hp = rayPlaneY(renderer.ray(sx, sy), drag.planeY);
+      if (hp && drag.hp) {
+        const d = fromEngine([hp[0] - drag.hp[0], 0, hp[2] - drag.hp[2]]);
+        np = [snapV(drag.start[0] + d[0]), drag.start[1], snapV(drag.start[2] + d[2])];
+      }
+    }
+    const delta = [0, 1, 2].map(k => np[k] - drag.start[k]);
+    for (const [i, st] of drag.starts) scene().entities[i].pos = st.map((v, k) => v + delta[k]);
+    S.needsRender = true;
+    renderInspector();
+    return;
+  }
+  S.needsRender = true;
+});
+window.addEventListener("mouseup", () => {
+  if (drag && drag.mode === "move" && drag.moved) {
+    S.undo.push(drag.snap0); S.redo.length = 0; S.dirty = true; updateTitle();
+  }
+  drag = null;
+});
+$("#viewportWrap").addEventListener("wheel", ev => {
+  if (S.game) return;
+  ev.preventDefault();
+  S.cam.dist = Math.max(80, Math.min(12000, S.cam.dist * Math.exp(ev.deltaY * 0.0012)));
+  S.needsRender = true;
+}, { passive: false });
+
+function rayPlaneY(ray, y) {
+  if (Math.abs(ray.d[1]) < 1e-6) return null;
+  const t = (y - ray.o[1]) / ray.d[1];
+  if (t <= 0) return null;
+  return [ray.o[0] + ray.d[0] * t, y, ray.o[2] + ray.d[2] * t];
+}
+// Select mesh-less entities by clicking inside their projected box.
+function pickBoxes(sx, sy) {
+  const csc = compileScene(scene(), S.project.meshes);
+  let best = -1, bz = 1e9;
+  csc.ents.forEach((d, i) => {
+    if (d.mesh >= 0) return;
+    const c = renderer.toCam([d.x + d.bx, d.y + d.by, d.z + d.bz]);
+    if (c[2] < NEAR_Z) return;
+    const p = renderer.project(c), r = Math.max(d.hx, d.hy, d.hz) * GEOM_SCREEN / c[2];
+    if (Math.abs(p[0] - sx) < r && Math.abs(p[1] - sy) < r && c[2] < bz) { bz = c[2]; best = i; }
+  });
+  return best;
+}
+
+window.addEventListener("keydown", ev => {
+  const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName);
+  if (S.game) {
+    S.keys[ev.code] = true;
+    if (ev.code === "Escape") stopPlay();
+    if (!typing) ev.preventDefault();
+    return;
+  }
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") { ev.preventDefault(); saveProject(); return; }
+  if (typing && ev.key === "Escape") {
+    if (document.activeElement.id === "entityFilter") { document.activeElement.value = ""; refreshUI(); }
+    document.activeElement.blur(); return;
+  }
+  if (typing) return;
+  if (!$("#modal").hidden) { if (ev.key === "Escape") closeModal(); return; }
+  const ctrl = ev.ctrlKey || ev.metaKey, key = ev.key.toLowerCase();
+  if (ctrl && key === "z") { ev.preventDefault(); ev.shiftKey ? redo() : undo(); }
+  else if (ctrl && key === "y") { ev.preventDefault(); redo(); }
+  else if (ctrl && key === "d") { ev.preventDefault(); duplicateEntity(); }
+  else if (ctrl && key === "c") { ev.preventDefault(); copySelection(); }
+  else if (ctrl && key === "x") { ev.preventDefault(); if (copySelection()) deleteSelected(); }
+  else if (ctrl && key === "v") { ev.preventDefault(); pasteClipboard(); }
+  else if (ctrl && key === "a") { ev.preventDefault(); selectAll(); }
+  else if (ctrl) return;
+  else if (ev.key === "Delete" || ev.key === "Backspace") deleteSelected();
+  else if (ev.key === "Escape") select("scene", -1);
+  else if (key === "f") focusSelected();
+  else if (key === "p") ev.shiftKey ? playFromHere() : startPlay();
+  else if (key === "r") rotateSelection(ev.shiftKey ? -90 : 90);
+  else if (key === "h") ev.altKey ? unhideAll() : toggleFlag("editorHidden");
+  else if (key === "l") toggleFlag("locked");
+  else if (ev.key === "End") dropToFloor();
+  else if (ev.key === "Home") frameScene();
+  else if (ev.key === "?" || (ev.key === "/" && ev.shiftKey)) showHelp();
+  else if (["1", "3", "7"].includes(ev.key)) viewPreset(ev.key, ev.ctrlKey);
+  else if (ev.key.startsWith("Arrow") || ev.key === "PageUp" || ev.key === "PageDown") { ev.preventDefault(); nudge(ev.key, ev.shiftKey ? 4 : 1); }
+});
+window.addEventListener("keyup", ev => { S.keys[ev.code] = false; });
+
+// ---------------------------------------------------------------- play mode --
+function readInput() {
+  const k = S.keys;
+  const inp = {
+    left: k.ArrowLeft || k.KeyA, right: k.ArrowRight || k.KeyD, up: k.ArrowUp || k.KeyW, down: k.ArrowDown || k.KeyS,
+    cross: k.Space || k.KeyJ, circle: k.KeyK, square: k.KeyU, triangle: k.KeyI, select: k.Backspace || k.Tab,
+    start: k.Enter, l1: k.KeyQ, r1: k.KeyE, l2: k.KeyZ, r2: k.KeyC, stickX: 0, stickY: 0,
+  };
+  const gp = navigator.getGamepads ? [...navigator.getGamepads()].find(Boolean) : null;
+  if (gp) {
+    const b = i => gp.buttons[i] && gp.buttons[i].pressed;
+    inp.cross ||= b(0); inp.circle ||= b(1); inp.square ||= b(2); inp.triangle ||= b(3);
+    inp.start ||= b(9); inp.select ||= b(8); inp.l1 ||= b(4); inp.r1 ||= b(5); inp.l2 ||= b(6); inp.r2 ||= b(7);
+    inp.up ||= b(12); inp.down ||= b(13); inp.left ||= b(14); inp.right ||= b(15);
+    const ax = Math.round((gp.axes[0] || 0) * 127), ay = Math.round((gp.axes[1] || 0) * 127);
+    if (Math.abs(ax) > 40) inp.stickX = ax;
+    if (Math.abs(ay) > 40) inp.stickY = ay;
+  }
+  for (const key in inp) if (typeof inp[key] !== "number") inp[key] = !!inp[key];
+  return inp;
+}
+
+function compiledScenes(scripts = []) {
+  const { sounds } = resolveSounds(S.project);
+  return S.project.scenes.map(s => compileScene(s, S.project.meshes, sounds, S.project.scenes.length, scripts));
+}
+async function startPlay(fromTitle = false, spawn = null) {
+  if (S.starting) return;
+  let compiled = [];
+  if ((S.project.scripts || []).length) {
+    S.starting = true;
+    try { compiled = await compileProject(); }
+    catch (e) { toast("Couldn't compile the scripts: " + e.message, 4000); return; }
+    finally { S.starting = false; }
+    refreshScriptViews();
+    const bad = compiled.find(r => !r.ok);
+    if (bad) {
+      openScript(bad.name, bad.errors[0]?.line);
+      toast(`Script "${bad.name}" has errors. Fix them to play.`, 3500);
+      return;
+    }
+  }
+  if (S.centerTab !== null) showCenter(null);
+  ensureCompiled();
+  const scenes = compiledScenes(compiled);
+  const { sounds } = resolveSounds(S.project);
+  if (S.audio) S.audio.stop();
+  S.audio = new AudioPlayer(sounds);
+  S.audio.muted = localStorage.getItem("psxforge.mute") === "1";
+  consoleClear(); S.printedThisRun = false;
+  if (compiled.length) consoleLog(`▶ Play (${compiled.length} script${compiled.length > 1 ? "s" : ""})`, "info");
+  S.game = new Game(S.project, scenes, fromTitle ? 0 : S.scene, !fromTitle,
+    { audio: S.audio, sfx: sfxIndices(S.project), titleMusic: soundIndex(sounds, S.project.titleMusic),
+      scripts: compiled.map(r => prepareScript(r, r.name)), log: consoleLog });
+  if (spawn && S.game.player >= 0) {
+    S.game.px = spawn[0] << 8; S.game.py = spawn[1] << 8; S.game.pz = spawn[2] << 8;
+    S.game.camYaw = Math.round(-S.cam.yaw * 4096 / (2 * Math.PI)) & 4095;
+    S.game.snapCamera();
+  }
+  S.keys = {};
+  renderer.accurate = true;
+  $("#playBanner").hidden = false;
+  $("#btnPlay").textContent = "■ Stop";
+  document.activeElement.blur();
+  S.lastT = performance.now(); S.acc = 0;
+}
+function stopPlay() {
+  S.game = null;
+  if (S.audio) { S.audio.stop(); S.audio = null; }
+  $("#playBanner").hidden = true;
+  $("#btnPlay").textContent = "▶ Play";
+  S.needsRender = true;
+}
+
+function loop(t) {
+  if (S.game) {
+    S.acc += Math.min(100, t - S.lastT); S.lastT = t;
+    let hud = null;
+    while (S.acc >= 1000 / 60) { hud = S.game.step(readInput()); S.acc -= 1000 / 60; }
+    if (hud) { S.game.render(renderer, S.meshC, S.texC); drawHUD(hud); }
+  } else if (S.needsRender && S.project) {
+    S.needsRender = false;
+    renderEditor();
+  }
+  requestAnimationFrame(loop);
+}
+
+// --------------------------------------------------------------- entities --
+function meshIndexByName(name, factory) {
+  let i = S.project.meshes.findIndex(m => m.name === name);
+  if (i < 0) { S.project.meshes.push(factory()); i = S.project.meshes.length - 1; S.assetsVersion++; }
+  return i;
+}
+const ADD = {
+  "Player": ["player", "Hero"], "Ground": ["static", "Ground"], "Block": ["static", "Cube"], "Platform": ["static", "Platform"],
+  "Moving platform": ["mover", "Platform"], "Gem": ["collect", "Gem"], "Enemy": ["patrol", "Sphere"],
+  "Spikes": ["hazard", "Spikes"], "Goal": ["goal", "Goal Flag"], "Decoration": ["spinner", "Cone"],
+  "Ramp": ["static", "Ramp"], "Pillar": ["static", "Pillar"],
+  "Coin": ["coin", "Coin"], "Checkpoint": ["checkpoint", "Checkpoint"], "Spring": ["spring", "Spring"],
+  "Key": ["key", "Key"], "Door": ["door", "Door"], "Chaser": ["chaser", "Enemy"],
+  "Falling block": ["falling", "Platform"], "Switch": ["trigger", "Switch"], "Trigger zone": ["trigger", null],
+};
+function addEntity(label) {
+  const [beh, meshName] = ADD[label];
+  if (beh === "player") {
+    const i = scene().entities.findIndex(e => e.behavior === "player");
+    if (i >= 0) { select("entity", i); focusSelected(); return toast("This scene already has a player"); }
+  }
+  mutate(() => {
+    const mi = meshName ? meshIndexByName(meshName, PRIMITIVES[meshName]) : -1;
+    const t = S.cam.target;
+    const pos = fromEngine([snapV(t[0]), 0, snapV(t[2])]);
+    pos[1] = { collect: 60, patrol: 40, coin: 40, key: 40 }[beh] ?? (label === "Falling block" ? 128 : 0);
+    const taken = scene().entities.some(e => e.name === label);
+    const ent = newEntity(taken ? uniqueName(label) : label, mi, beh, pos);
+    if (["player", "chaser", "patrol"].includes(beh)) ent.shadow = true;
+    if (beh === "chaser" || beh === "patrol") ent.stompable = beh === "chaser";
+    if (label === "Switch") Object.assign(ent.params, { pressX: true, once: false });
+    if (beh === "trigger") ent.actions = [{ type: "message", text: label === "Switch" ? "CLICK!" : "HELLO!" }];
+    scene().entities.push(ent);
+    S.sel = { kind: "entity", idx: scene().entities.length - 1 }; S.multi.clear();
+  }, { assets: true });
+}
+function duplicateEntity() {
+  const sel = selEnts();
+  if (!sel.length) return;
+  mutate(() => {
+    const ents = scene().entities, first = ents.length;
+    for (const i of sel) {
+      const e = JSON.parse(JSON.stringify(ents[i]));
+      e.pos[0] += Math.max(16, snapSize() * 4); e.name = uniqueName(e.name);
+      ents.push(e);
+    }
+    S.sel = { kind: "entity", idx: first }; S.multi = new Set(sel.map((_, k) => first + k).slice(1));
+  });
+}
+function uniqueName(name) {
+  const base = name.replace(/ \d+$/, ""), names = new Set(scene().entities.map(e => e.name));
+  for (let n = 2; ; n++) if (!names.has(`${base} ${n}`)) return `${base} ${n}`;
+}
+function deleteSelected() {
+  const { kind, idx } = S.sel;
+  if (kind === "entity") mutate(() => {
+    const ents = scene().entities, gone = new Set(selEnts());
+    // children of deleted objects move up to the nearest surviving ancestor
+    ents.forEach((x, i) => {
+      if (gone.has(i)) return;
+      let pi = parentIdx(ents, i), guard = 0;
+      while (pi >= 0 && gone.has(pi) && guard++ <= MAX_DEPTH) pi = parentIdx(ents, pi);
+      if (pi !== parentIdx(ents, i)) { if (pi >= 0) x.parent = ents[pi].name; else delete x.parent; }
+    });
+    for (const i of selEnts().sort((a, b) => b - a)) scene().entities.splice(i, 1);
+    S.sel = { kind: "scene", idx: -1 }; S.multi.clear();
+  });
+  else if (kind === "mesh") deleteMesh(idx);
+  else if (kind === "texture") deleteTexture(idx);
+}
+function deleteMesh(i) {
+  const users = S.project.scenes.reduce((a, s) => a + s.entities.filter(e => e.mesh === i).length, 0);
+  if (users && !confirm(`${users} entities use this mesh; they'll become invisible. Delete?`)) return;
+  mutate(() => {
+    S.project.meshes.splice(i, 1);
+    for (const s of S.project.scenes) for (const e of s.entities) e.mesh = e.mesh === i ? -1 : e.mesh > i ? e.mesh - 1 : e.mesh;
+    S.sel = { kind: "scene", idx: -1 };
+  }, { assets: true });
+}
+function deleteTexture(i) {
+  mutate(() => {
+    S.project.textures.splice(i, 1);
+    for (const m of S.project.meshes) m.texture = m.texture === i ? -1 : m.texture > i ? m.texture - 1 : m.texture;
+    S.sel = { kind: "scene", idx: -1 };
+  }, { assets: true });
+}
+
+function select(kind, idx, additive = false, range = false) {
+  if (kind === "entity" && S.sel.kind === "entity" && range) {
+    const [a, b] = [Math.min(S.sel.idx, idx), Math.max(S.sel.idx, idx)];
+    for (let i = a; i <= b; i++) if (i !== idx) S.multi.add(i);
+    S.multi.delete(idx); S.sel.idx = idx;
+  } else if (kind === "entity" && S.sel.kind === "entity" && additive) {
+    if (idx === S.sel.idx) {                       // toggle primary off
+      const rest = [...S.multi];
+      if (rest.length) { S.sel.idx = rest[0]; S.multi.delete(rest[0]); }
+      else { S.sel = { kind: "scene", idx: -1 }; }
+    } else if (S.multi.has(idx)) S.multi.delete(idx);
+    else { S.multi.add(S.sel.idx); S.sel.idx = idx; }
+  } else { S.sel = { kind, idx }; S.multi = new Set(); }
+  S.needsRender = true;
+  refreshUI();
+}
+function selectAll() {
+  const ids = scene().entities.map((e, i) => i).filter(i => !scene().entities[i].locked && !scene().entities[i].editorHidden);
+  if (!ids.length) return;
+  S.sel = { kind: "entity", idx: ids[0] }; S.multi = new Set(ids.slice(1));
+  S.needsRender = true; refreshUI();
+}
+
+// -------------------------------------------------------------- side panels --
+function refreshUI() {
+  if (!S.project) return;
+  fixSelection();
+  const ss = $("#sceneSelect");
+  ss.innerHTML = "";
+  S.project.scenes.forEach((s, i) => ss.append(el("option", { value: i, selected: i === S.scene }, `${i + 1}. ${s.name}`)));
+
+  renderEntityTree();
+  updateProblems();
+
+  const ml = $("#meshList");
+  ml.innerHTML = "";
+  ensureCompiled();
+  S.project.meshes.forEach((m, i) => {
+    ml.append(el("li", { class: S.sel.kind === "mesh" && S.sel.idx === i ? "sel" : "", onclick: () => select("mesh", i) },
+      el("span", { class: "dot", style: `background:${hex(m.color)}` }), m.name, el("span", { class: "tag" }, `${S.meshC[i]?.tris ?? 0} tris`)));
+  });
+  const tl = $("#textureList");
+  tl.innerHTML = "";
+  S.project.textures.forEach((t, i) => {
+    tl.append(el("li", { class: S.sel.kind === "texture" && S.sel.idx === i ? "sel" : "", onclick: () => select("texture", i) },
+      textureToCanvas(t), t.name, el("span", { class: "tag" }, `${t.w}×${t.h}`)));
+  });
+  renderSoundList();
+  renderInspector();
+  renderScriptList(); renderCenterTabs();
+  if (S.centerTab !== null) updateScriptPane();
+  if ((S.project.scripts || []).some(sc => S.scriptRes.get(sc.name)?.src !== sc.source)) scheduleScriptCompile(150);
+}
+
+// Inspector field helpers
+function field(label, input) { return el("div", { class: "field" }, el("span", {}, label), input); }
+function textIn(val, set) { return el("input", { type: "text", value: val ?? "", onchange: ev => mutate(() => set(ev.target.value)) }); }
+function numIn(val, set, step = 1) { return el("input", { type: "number", value: val, step, onchange: ev => mutate(() => set(+ev.target.value)) }); }
+function checkIn(val, set) { return el("input", { type: "checkbox", checked: !!val, onchange: ev => mutate(() => set(ev.target.checked)) }); }
+function colorIn(val, set) { return el("input", { type: "color", value: hex(val), onchange: ev => mutate(() => set(unhex(ev.target.value)), { assets: true }) }); }
+function vecIn(vals, set, step = 1) {
+  return el("div", { class: "vec" + (vals.length === 4 ? " vec4" : "") }, vals.map((v, i) =>
+    el("input", { type: "number", value: Math.round(v * 1000) / 1000, step, title: "XYZW"[i], onchange: ev => mutate(() => { const a = vals.slice(); a[i] = +ev.target.value; set(a); }) })));
+}
+function selectIn(options, val, set, opts = {}) {
+  return el("select", { onchange: ev => mutate(() => set(isNaN(+ev.target.value) || ev.target.value === "" ? ev.target.value : +ev.target.value), opts) },
+    options.map(([v, l]) => el("option", { value: v, selected: v === val }, l)));
+}
+
+function renderInspector() {
+  const ins = $("#inspector");
+  ins.innerHTML = "";
+  const { kind, idx } = S.sel, p = S.project;
+  if (kind === "entity" && S.multi.size) {
+    const sel = selEnts(), ents = sel.map(i => scene().entities[i]);
+    const all = (f) => ents.every(e => !!e[f]);
+    ins.append(
+      el("h3", {}, `${sel.length} entities`, el("small", {}, "multi-select")),
+      el("div", { class: "help" }, ents.map(e => e.name).join(", ")),
+      field("Mesh", selectIn([["", "(mixed)"], [-1, "(none — invisible)"], ...p.meshes.map((m, i) => [i, m.name])], "", v => { if (v !== "") ents.forEach(e => e.mesh = v); })),
+      field("Behaviour", selectIn([["", "(mixed)"], ...BEHAVIORS.map(b => [b, b])], "", v => { if (v) ents.forEach(e => { e.behavior = v; e.params = defaultParams(v); }); })),
+      field("Scale", numIn("", v => ents.forEach(e => e.scale = Math.max(0.05, Math.min(7.9, v))), 0.1)),
+      field("Solid", checkIn(all("solid"), v => ents.forEach(e => e.solid = v))),
+      field("Hidden in game", checkIn(all("hidden"), v => ents.forEach(e => e.hidden = v))),
+      scriptSection(null, sel),
+      el("div", { class: "row" },
+        el("button", { onclick: duplicateEntity }, "Duplicate"),
+        el("button", { onclick: () => rotateSelection(90) }, "Rotate 90°"),
+        el("button", { onclick: dropToFloor }, "Drop to floor"),
+        el("button", { onclick: () => alignSelection(0) }, "Align X"),
+        el("button", { onclick: () => alignSelection(2) }, "Align Z"),
+        el("button", { onclick: () => alignSelection(1) }, "Align Y"),
+        el("button", { onclick: focusSelected }, "Focus"),
+        el("button", { class: "danger", onclick: deleteSelected }, "Delete")),
+      el("div", { class: "help" }, "Ctrl-click toggles, Shift-click selects a range. Align snaps everyone to the primary (last clicked) entity."));
+    return;
+  }
+  if (kind === "entity") {
+    const e = scene().entities[idx];
+    const [help] = BEH_INFO[e.behavior] || [""];
+    ins.append(
+      el("h3", {}, e.name, el("small", {}, "entity")),
+      field("Name", textIn(e.name, v => renameEntity(e, v))),
+      field("Behaviour", selectIn(BEHAVIORS.map(b => [b, b]), e.behavior, v => { e.behavior = v; e.params = defaultParams(v); if (v === "static") e.solid = true; })),
+      el("div", { class: "help" }, help),
+      field("Mesh", selectIn([[-1, "(none — invisible)"], ...p.meshes.map((m, i) => [i, m.name])], e.mesh, v => e.mesh = v)),
+      field("Position", vecIn(e.pos, v => e.pos = v, 16)),
+      field("Rotation °", vecIn(e.rot, v => e.rot = v, 15)),
+      field("Scale", numIn(e.scale, v => e.scale = Math.max(0.05, Math.min(7.9, v)), 0.1)),
+      field("Solid", checkIn(e.solid, v => e.solid = v)),
+      field("Hidden", checkIn(e.hidden, v => e.hidden = v)),
+      field("Blob shadow", checkIn(e.shadow, v => e.shadow = v)),
+      field("Starts disabled", checkIn(e.startDisabled, v => e.startDisabled = v)),
+    );
+    if (e.startDisabled) ins.append(el("div", { class: "help" }, "Not there when the stage starts. A trigger's Enable/Toggle action brings it in."));
+    const pr = e.params || (e.params = {});
+    const sounds = resolveSounds(p).sounds;
+    if (e.behavior === "patrol" || e.behavior === "chaser") ins.append(field("Stompable", checkIn(e.stompable, v => e.stompable = v)));
+    if (e.behavior === "spring") ins.append(field("Launch power", numIn(pr.power ?? 22, v => pr.power = Math.max(1, v))));
+    if (e.behavior === "key" || e.behavior === "door") ins.append(field(e.behavior === "key" ? "Key number" : "Needs key", selectIn(KEY_COLORS.map((c, i) => [i, c]), pr.color ?? 0, v => pr.color = v)));
+    if (e.behavior === "chaser") ins.append(field("Sight range", numIn(pr.range ?? 600, v => pr.range = v, 32)), field("Speed", numIn(pr.speed ?? 3, v => pr.speed = Math.max(1, v))));
+    if (e.behavior === "falling") ins.append(field("Delay (frames)", numIn(pr.delay ?? 30, v => pr.delay = Math.max(1, v))));
+    if (e.behavior === "coin") ins.append(field("Score", numIn(pr.score ?? 10, v => pr.score = v)));
+    if (e.behavior === "trigger") {
+      ins.append(
+        field("Only once", checkIn(pr.once ?? true, v => pr.once = v)),
+        field("Press X to use", checkIn(pr.pressX, v => pr.pressX = v)));
+      if (e.mesh < 0 && !e.box) ins.append(field("Zone size", vecIn(pr.size || [128, 128, 128], v => pr.size = v.map(x => Math.max(8, x)), 16)));
+      ins.append(actionsEditor(e, sounds));
+    }
+    if (e.behavior === "player") ins.append(field("Run speed", numIn(pr.speed ?? 6, v => pr.speed = v)), field("Jump power", numIn(pr.jump ?? 14, v => pr.jump = v)));
+    if (e.behavior === "spinner") ins.append(field("Spin °/frame", numIn(pr.speed ?? 3, v => pr.speed = v)));
+    if (e.behavior === "patrol" || e.behavior === "mover") ins.append(field("Offset", vecIn(pr.offset || [0, 0, 0], v => pr.offset = v, 16)), field("Speed", numIn(pr.speed ?? 16, v => pr.speed = v)));
+    if (e.behavior === "goal") ins.append(field("Always open", checkIn(pr.alwaysOpen, v => pr.alwaysOpen = v)));
+    ins.append(el("hr"), scriptSection(e, [idx]), parentField(e, idx));
+    ins.append(el("hr"), field("Custom box", checkIn(!!e.box, v => e.box = v ? { center: [0, 32, 0], half: [32, 32, 32] } : undefined)));
+    if (e.box) ins.append(field("Box centre", vecIn(e.box.center, v => e.box.center = v, 8)), field("Box half", vecIn(e.box.half, v => e.box.half = v, 8)));
+    else ins.append(el("div", { class: "help" }, "Collision uses the mesh's bounding box (yellow wireframe)."));
+    ins.append(el("div", { class: "row" },
+      el("button", { onclick: duplicateEntity }, "Duplicate"),
+      el("button", { onclick: focusSelected }, "Focus"),
+      el("button", { onclick: dropToFloor, title: "End" }, "Drop to floor"),
+      el("button", { onclick: () => rotateSelection(90), title: "R" }, "Rotate 90°"),
+      e.mesh >= 0 ? el("button", { onclick: () => select("mesh", e.mesh) }, "Edit mesh") : null,
+      el("button", { class: "danger", onclick: deleteSelected }, "Delete")));
+  } else if (kind === "mesh") {
+    const m = p.meshes[idx], mc = S.meshC[idx];
+    ins.append(
+      el("h3", {}, m.name, el("small", {}, "mesh")),
+      field("Name", textIn(m.name, v => m.name = v)),
+      field("Colour", colorIn(m.color, v => { m.color = v; })),
+      field("Texture", selectIn([[-1, "(none)"], ...p.textures.map((t, i) => [i, t.name])], m.texture ?? -1, v => m.texture = v, { assets: true })),
+      field("Double sided", checkIn(m.doubleSided, v => { m.doubleSided = v; S.assetsVersion++; })),
+      field("Unlit", checkIn(m.unlit, v => { m.unlit = v; S.assetsVersion++; })),
+      field("Translucent", checkIn(m.semiTransparent, v => { m.semiTransparent = v; S.assetsVersion++; })),
+      field("Floor layer", checkIn(m.floor, v => { m.floor = v; S.assetsVersion++; })),
+      el("div", { class: "help" }, "Floor layer: always drawn behind everything else. Use it for flat ground so objects standing on it are never cut off (the PS1 has no depth buffer)."),
+      el("div", { class: "help" }, `${m.verts.length} vertices · ${mc?.tris ?? 0} triangles. Face colours override the mesh colour.`),
+      el("div", { class: "row" },
+        el("button", { onclick: () => mutate(() => m.faces.forEach(f => f.color = null), { assets: true }) }, "Clear face colours"),
+        el("button", { onclick: () => mutate(() => m.verts = m.verts.map(v => v.map(x => Math.round(x * 2))), { assets: true }) }, "Scale ×2"),
+        el("button", { onclick: () => mutate(() => m.verts = m.verts.map(v => v.map(x => Math.round(x / 2))), { assets: true }) }, "Scale ½"),
+        el("button", { onclick: () => mutate(() => { const c = JSON.parse(JSON.stringify(m)); c.name += " copy"; p.meshes.push(c); S.sel.idx = p.meshes.length - 1; }, { assets: true }) }, "Duplicate"),
+        el("button", { class: "danger", onclick: () => deleteMesh(idx) }, "Delete")),
+    );
+  } else if (kind === "texture") {
+    const t = p.textures[idx], cv = textureToCanvas(t);
+    cv.className = "texprev";
+    ins.append(
+      el("h3", {}, t.name, el("small", {}, "texture")),
+      field("Name", textIn(t.name, v => t.name = v)),
+      cv,
+      el("div", { class: "help" }, `${t.w}×${t.h}, 4-bit (16 colour CLUT). Colours are stored as 15-bit like the PS1.`),
+      field("Index 0 clear", checkIn(t.transparent, v => { t.transparent = v; S.assetsVersion++; })),
+      el("div", { class: "pal" }, t.palette.map((c, i) => el("input", { type: "color", value: hex(c), title: `index ${i}`, onchange: ev => mutate(() => t.palette[i] = unhex(ev.target.value), { assets: true }) }))),
+      el("div", { class: "row" }, el("button", { class: "danger", onclick: () => deleteTexture(idx) }, "Delete")),
+    );
+  } else if (kind === "sound") {
+    soundInspector(ins, idx);
+  } else if (kind === "game") {
+    const rs = resolveSounds(p), sOpts = [["", "(none)"], ...rs.sounds.map(x => [x.name, x.name])];
+    const sfxTable = el("div", { class: "sfxmap" }, el("div", { class: "sub" }, "Sound effects"),
+      ...SFX_EVENTS.map(ev => field(ev, selectIn(sOpts, (rs.sfx || {})[ev] ?? "", v => { ownSounds(); p.sfx[ev] = v; }))));
+    ins.append(
+      el("h3", {}, "Game settings"),
+      field("Title", textIn(p.title, v => p.title = v.toUpperCase().slice(0, 24))),
+      field("Subtitle", textIn(p.subtitle, v => p.subtitle = v.toUpperCase().slice(0, 36))),
+      field("Lives", numIn(p.lives ?? 3, v => p.lives = Math.max(1, Math.min(99, v)))),
+      field("Title bg", colorIn(p.titleBg, v => p.titleBg = v)),
+      field("Title music", selectIn(sOpts, p.titleMusic ?? "", v => p.titleMusic = v)),
+      sfxTable,
+      el("div", { class: "help" }, "Scenes play in order. Reaching the goal of the last scene wins the game. ",
+        "The built disc boots to a title screen; press START."),
+      el("div", { class: "row" }, el("button", { onclick: () => startPlay(true) }, "Play from title screen")),
+    );
+  } else {
+    const s = scene(), cam = s.camera || (s.camera = {});
+    ins.append(
+      el("h3", {}, s.name, el("small", {}, "scene")),
+      field("Name", textIn(s.name, v => s.name = v.toUpperCase().slice(0, 38))),
+      field("Background", colorIn(s.bg, v => s.bg = v)),
+      field("Ambient", colorIn(s.ambient, v => s.ambient = v)),
+      field("Light dir", vecIn(s.lightDir || [0.4, 1, 0.5], v => s.lightDir = v, 0.1)),
+      field("Camera", selectIn([["follow", "Follow player (L1/R1 turn)"], ["fixed", "Fixed"], ["side", "Side-scroller (2.5D)"], ["top", "Top-down"]], cam.mode || "follow", v => cam.mode = v)),
+      field("Cam distance", numIn(cam.dist ?? 520, v => cam.dist = v, 16)),
+      field("Cam height", numIn(cam.height ?? 260, v => cam.height = v, 16)),
+      ...(cam.mode === "side" || cam.mode === "top" ? [field("Cam angle °", numIn(cam.yaw ?? 0, v => cam.yaw = v, 15))] : []),
+      ...(cam.mode === "fixed" ? [field("Fixed cam pos", vecIn(cam.pos || [0, 400, 800], v => cam.pos = v, 16))] : []),
+      el("div", { class: "help" }, { follow: "Chases the player; L1/R1 (Q/E) rotate.", fixed: "Stays at one spot and looks at the player.",
+        side: "Looks at the level from the side at a fixed angle; the player only moves left/right.", top: "Looks down from above at a fixed angle." }[cam.mode || "follow"]),
+      field("Death height", numIn(s.killY ?? -600, v => s.killY = v, 16)),
+      field("Draw distance", numIn(s.drawDist ?? 6000, v => s.drawDist = v, 100)),
+      field("Fog", checkIn(s.fog?.on, v => { s.fog = { color: [110, 110, 130], near: 1500, far: 4000, ...(s.fog || {}), on: v }; })),
+      ...(s.fog?.on ? [
+        field("Fog colour", colorIn(s.fog.color || [110, 110, 130], v => s.fog.color = v)),
+        field("Fog start", numIn(s.fog.near ?? 1500, v => s.fog.near = Math.max(0, v), 100)),
+        field("Fog end", numIn(s.fog.far ?? 4000, v => s.fog.far = Math.max((s.fog.near ?? 0) + 1, v), 100)),
+        el("div", { class: "help" }, "Faces fade to the fog colour and vanish past Fog end, which also saves GPU time.")] : []),
+      field("Time limit (s)", numIn(s.timeLimit ?? 0, v => s.timeLimit = Math.max(0, Math.min(9999, v)), 10)),
+      field("Music", selectIn([["", "(none)"], ...resolveSounds(p).sounds.map(x => [x.name, x.name])], s.music ?? "", v => s.music = v)),
+      el("div", { class: "row" },
+        el("button", { onclick: () => startPlay() }, "▶ Play this scene"),
+        el("button", { disabled: S.scene === 0, onclick: () => moveScene(-1) }, "Move up"),
+        el("button", { disabled: S.scene === p.scenes.length - 1, onclick: () => moveScene(1) }, "Move down"),
+        el("button", { onclick: () => mutate(() => { const c = JSON.parse(JSON.stringify(s)); c.name += " COPY"; p.scenes.splice(S.scene + 1, 0, c); S.scene++; }) }, "Duplicate"),
+        el("button", { class: "danger", disabled: p.scenes.length < 2, onclick: () => confirm("Delete scene?") && mutate(() => { p.scenes.splice(S.scene, 1); S.scene = Math.max(0, S.scene - 1); }) }, "Delete")),
+    );
+  }
+}
+// ---------------------------------------------------------- trigger actions --
+function actionsEditor(e, sounds) {
+  const acts = e.actions || (e.actions = []);
+  const names = scene().entities.map(x => x.name).filter(n => n !== e.name);
+  const soundOpts = [["", "(none)"], ...sounds.map(s => [s.name, s.name])];
+  const box = el("div", { class: "actions" }, el("div", { class: "sub" }, `Actions (${acts.length})`));
+  acts.forEach((a, i) => {
+    const t = a.type || "message";
+    const row = el("div", { class: "action" },
+      el("div", { class: "row action-head" },
+        el("b", {}, `${i + 1}.`),
+        selectIn(ACTIONS.map(x => [x, x]), t, v => { acts[i] = { type: v }; }),
+        el("button", { title: "Move up", disabled: i === 0, onclick: () => mutate(() => { [acts[i - 1], acts[i]] = [acts[i], acts[i - 1]]; }) }, "↑"),
+        el("button", { title: "Move down", disabled: i === acts.length - 1, onclick: () => mutate(() => { [acts[i + 1], acts[i]] = [acts[i], acts[i + 1]]; }) }, "↓"),
+        el("button", { class: "danger", title: "Remove", onclick: () => mutate(() => acts.splice(i, 1)) }, "✕")),
+      el("div", { class: "help" }, ACTION_HELP[t] || ""));
+    if (t === "message") row.append(
+      el("textarea", { rows: 3, maxlength: 144, value: a.text || "", onchange: ev => mutate(() => a.text = ev.target.value) }, a.text || ""),
+      field("Show frames", numIn(a.frames ?? 180, v => a.frames = Math.max(1, v), 30)));
+    if (["enable", "disable", "toggle"].includes(t)) row.append(field("Target", selectIn([["", "(choose)"], ...names.map(n => [n, n])], a.target ?? "", v => a.target = v)));
+    if (t === "teleport" || t === "checkpoint") row.append(field("Position", vecIn(a.pos || [0, 0, 0], v => a.pos = v, 16)),
+      el("button", { onclick: () => mutate(() => { const pl = scene().entities.find(x => x.behavior === "player"); a.pos = (pl ? pl.pos : e.pos).slice(); }) }, "Use player start"));
+    if (t === "scene") row.append(field("Scene", selectIn(S.project.scenes.map((sc, k) => [k, `${k + 1}. ${sc.name}`]), a.scene ?? 0, v => a.scene = v)));
+    if (t === "sound" || t === "music") row.append(field("Sound", selectIn(soundOpts, a.sound ?? "", v => a.sound = v)));
+    if (t === "score" || t === "life") row.append(field("Amount", numIn(a.amount ?? (t === "score" ? 100 : 1), v => a.amount = v)));
+    box.append(row);
+  });
+  box.append(el("button", { class: "wide", onclick: () => mutate(() => acts.push({ type: "message", text: "" })) }, "+ Add action"));
+  return box;
+}
+
+// ------------------------------------------------------------------ sounds --
+// Projects without a "sounds" list use the built-in set; the first edit copies it in.
+function ownSounds() {
+  const p = S.project;
+  if (!("sounds" in p)) {
+    const d = defaultSounds() || { sounds: [], sfx: {} };
+    p.sounds = JSON.parse(JSON.stringify(d.sounds));
+    p.sfx = { ...d.sfx };
+  }
+  if (!p.sfx) p.sfx = {};
+  return p.sounds;
+}
+function renameSoundRefs(from, to) {
+  const p = S.project;
+  for (const k in p.sfx || {}) if (p.sfx[k] === from) p.sfx[k] = to;
+  if (p.titleMusic === from) p.titleMusic = to;
+  for (const sc of p.scenes) {
+    if (sc.music === from) sc.music = to;
+    for (const e of sc.entities) for (const a of e.actions || []) if (a.sound === from) a.sound = to;
+  }
+}
+function uniqueSoundName(base) {
+  const names = new Set(resolveSounds(S.project).sounds.map(s => s.name));
+  let n = base, k = 2;
+  while (names.has(n)) n = `${base}${k++}`;
+  return n;
+}
+let previewPlayer = null;
+function previewSound(snd) {
+  if (previewPlayer) previewPlayer.stop();
+  previewPlayer = new AudioPlayer([snd]);
+  if (snd.loop) { previewPlayer.music(0); setTimeout(() => previewPlayer && previewPlayer.music(-1), 8000); }
+  else previewPlayer.play(0);
+}
+function stopPreview() { if (previewPlayer) { previewPlayer.stop(); previewPlayer = null; } }
+function addSound(snd) {
+  mutate(() => { const list = ownSounds(); snd.name = uniqueSoundName(snd.name); list.push(snd); S.sel = { kind: "sound", idx: list.length - 1 }; });
+  switchTab("audio");
+}
+function renderSoundList() {
+  const ul = $("#soundList");
+  if (!ul) return;
+  ul.innerHTML = "";
+  const { sounds } = resolveSounds(S.project);
+  let total = 0;
+  sounds.forEach((snd, i) => {
+    const bytes = soundBytes(snd);
+    total += bytes;
+    ul.append(el("li", { class: S.sel.kind === "sound" && S.sel.idx === i ? "sel" : "", onclick: () => select("sound", i) },
+      el("span", { class: "icon on", title: "Preview", onclick: ev => { ev.stopPropagation(); previewSound(snd); } }, "▶"),
+      el("span", { class: "nm" }, snd.name),
+      el("span", { class: "tag" }, `${snd.kind === "pcm" ? "audio" : snd.kind}${snd.loop ? " ⟳" : ""} · ${(bytes / 1024).toFixed(1)}K`)));
+  });
+  const pct = Math.min(100, Math.round(total / SPU_RAM * 100));
+  $("#spuMeter").innerHTML = "";
+  $("#spuMeter").append(el("div", { class: "bar" + (total > SPU_RAM ? " over" : "") }, el("span", { style: `width:${pct}%` })),
+    el("small", {}, `SPU RAM ${(total / 1024).toFixed(0)} / ${(SPU_RAM / 1024).toFixed(0)} KB${"sounds" in S.project ? "" : " · built-in set"}`));
+}
+function soundInspector(ins, idx) {
+  const p = S.project, { sounds } = resolveSounds(p), snd = sounds[idx];
+  // edits go to the project's own copy
+  const own = fn => v => { const list = ownSounds(); fn(list[idx], v); };
+  const sf = (label, key, def, step = 1) => field(label, numIn(snd[key] ?? def, own((x, v) => x[key] = v), step));
+  const usedBy = [...SFX_EVENTS.filter(ev => (resolveSounds(p).sfx || {})[ev] === snd.name).map(ev => `“${ev}” event`),
+    ...(p.titleMusic === snd.name ? ["title music"] : []), ...p.scenes.filter(sc => sc.music === snd.name).map(sc => `${sc.name} music`)];
+  ins.append(
+    el("h3", {}, snd.name, el("small", {}, "sound")),
+    field("Name", el("input", { type: "text", value: snd.name, onchange: ev => {
+      const nn = ev.target.value.trim().slice(0, 24);
+      if (!nn || nn === snd.name) return;
+      if (sounds.some((x, k) => k !== idx && x.name === nn)) { toast("Another sound already has that name"); refreshUI(); return; }
+      mutate(() => { const old = snd.name; ownSounds()[idx].name = nn; renameSoundRefs(old, nn); });
+    } })),
+    field("Type", selectIn([["sfx", "Effect (synth)"], ["melody", "Melody (synth)"], ...(snd.kind === "pcm" ? [["pcm", "Imported audio"]] : [])], snd.kind || "sfx", own((x, v) => {
+      x.kind = v;
+      if (v === "melody" && !x.notes) Object.assign(x, { tempo: 240, notes: "C5 E5 G5 C6" });
+      if (v === "sfx" && !x.freq) Object.assign(x, { freq: 440, freqEnd: 440, dur: 0.2 });
+    }))));
+  if (snd.kind !== "pcm") ins.append(field("Wave", selectIn(WAVES.map(w => [w, w]), snd.wave || "square", own((x, v) => x.wave = v))));
+  if ((snd.kind || "sfx") === "sfx") ins.append(
+    sf("Start pitch Hz", "freq", 440, 10), sf("End pitch Hz", "freqEnd", snd.freq ?? 440, 10),
+    sf("Length (s)", "dur", 0.2, 0.02), sf("Attack (s)", "attack", 0.005, 0.005),
+    field("Arpeggio", el("input", { type: "text", value: (snd.arp || []).join(" "), placeholder: "semitones, e.g. 0 4 7",
+      onchange: ev => mutate(() => { const v = ev.target.value.trim().split(/[\s,]+/).filter(Boolean).map(Number).filter(n => isFinite(n)); ownSounds()[idx].arp = v.length ? v : undefined; }) })));
+  if (snd.kind === "melody") ins.append(
+    sf("Tempo (steps/min)", "tempo", 240, 10),
+    field("Notes", el("textarea", { rows: 4, value: snd.notes || "", onchange: ev => mutate(() => ownSounds()[idx].notes = ev.target.value) }, snd.notes || "")),
+    el("div", { class: "help" }, "Notes like C4 D#5 Bb3, “-” for a rest, “:2” to hold a note for 2 steps (E5:2)."));
+  if (snd.kind === "pcm") ins.append(el("div", { class: "help" }, `Imported audio, ${snd.rate} Hz, ${((snd.data || "").length * 0.75 / 2 / snd.rate).toFixed(2)} s.`),
+    field("Sample rate", selectIn([[snd.rate, `${snd.rate} Hz`], [11025, "11025 Hz (smaller)"]].filter((v, k, arr) => arr.findIndex(x => x[0] === v[0]) === k), snd.rate, own((x, v) => {
+      if (v >= x.rate) return;
+      // downsample by integer step
+      const bin = atob(x.data), step = Math.max(1, Math.round(x.rate / v)), n = Math.floor(bin.length / 2 / step);
+      let out = "";
+      for (let k = 0; k < n; k++) out += bin[2 * k * step] + bin[2 * k * step + 1];
+      x.data = btoa(out); x.rate = Math.round(x.rate / step);
+    }))));
+  ins.append(
+    field("Volume", numIn(snd.volume ?? 100, own((x, v) => x.volume = Math.max(0, Math.min(127, v))))),
+    field("Loop", checkIn(snd.loop, own((x, v) => x.loop = v))),
+    el("div", { class: "help" }, `${(soundBytes(snd) / 1024).toFixed(1)} KB of SPU RAM. ${usedBy.length ? "Used as: " + usedBy.join(", ") + "." : "Not used by the game events or music."} Loop for music.`),
+    el("div", { class: "row" },
+      el("button", { onclick: () => previewSound(snd) }, "▶ Preview"),
+      el("button", { onclick: stopPreview }, "■ Stop"),
+      el("button", { onclick: () => addSound(JSON.parse(JSON.stringify(snd))) }, "Duplicate"),
+      el("button", { class: "danger", onclick: () => mutate(() => { const list = ownSounds(); renameSoundRefs(list[idx].name, ""); list.splice(idx, 1); S.sel = { kind: "game", idx: -1 }; }) }, "Delete")));
+}
+
+function moveScene(d) {
+  mutate(() => { const sc = S.project.scenes, i = S.scene; [sc[i], sc[i + d]] = [sc[i + d], sc[i]]; S.scene = i + d; });
+}
+
+// ------------------------------------------------------------- QoL tools --
+// Clipboard carries the referenced meshes/textures so pasting works across
+// scenes and even across projects.
+function copySelection() {
+  const sel = selEnts();
+  if (!sel.length) return false;
+  const p = S.project, ents = sel.map(i => JSON.parse(JSON.stringify(scene().entities[i])));
+  const meshes = {}, textures = {};
+  for (const e of ents) if (e.mesh >= 0 && p.meshes[e.mesh]) {
+    const m = p.meshes[e.mesh];
+    meshes[e.mesh] = m;
+    if (m.texture >= 0 && p.textures[m.texture]) textures[m.texture] = p.textures[m.texture];
+  }
+  const clip = { ents, meshes, textures };
+  localStorage.setItem("psxforge.clipboard", JSON.stringify(clip));
+  toast(`Copied ${ents.length} entit${ents.length === 1 ? "y" : "ies"}`);
+  return true;
+}
+function pasteClipboard() {
+  const clip = JSON.parse(localStorage.getItem("psxforge.clipboard") || "null");
+  if (!clip?.ents?.length) return toast("Clipboard is empty");
+  mutate(() => {
+    const p = S.project, texMap = {}, meshMap = {};
+    const sameMesh = (a, b) => a.name === b.name && a.verts.length === b.verts.length && a.faces.length === b.faces.length;
+    for (const [ti, t] of Object.entries(clip.textures)) {
+      let j = p.textures.findIndex(x => x.name === t.name && x.w === t.w && x.h === t.h);
+      if (j < 0 && p.textures.length < 10) { p.textures.push(t); j = p.textures.length - 1; }
+      texMap[ti] = j;
+    }
+    for (const [mi, m] of Object.entries(clip.meshes)) {
+      let j = p.meshes.findIndex(x => sameMesh(x, m));
+      if (j < 0) { p.meshes.push({ ...m, texture: m.texture >= 0 ? texMap[m.texture] ?? -1 : -1 }); j = p.meshes.length - 1; }
+      meshMap[mi] = j;
+    }
+    // Keep the group's layout, centred on the camera target.
+    const c = [0, 2].map(k => clip.ents.reduce((a, e) => a + e.pos[k], 0) / clip.ents.length);
+    const t = fromEngine(S.cam.target);
+    const off = [snapV(t[0] - c[0]), 0, snapV(t[2] - c[1])];
+    const ents = scene().entities, first = ents.length;
+    const hasPlayer = ents.some(e => e.behavior === "player");
+    for (const e0 of clip.ents) {
+      const e = JSON.parse(JSON.stringify(e0));
+      if (e.behavior === "player" && hasPlayer) { e.behavior = "static"; e.params = {}; }
+      e.mesh = e.mesh >= 0 ? meshMap[e.mesh] ?? -1 : -1;
+      e.pos = e.pos.map((v, k) => v + off[k]);
+      if (ents.some(x => x.name === e.name)) e.name = uniqueName(e.name);
+      ents.push(e);
+    }
+    S.sel = { kind: "entity", idx: first };
+    S.multi = new Set(clip.ents.map((_, k) => first + k).slice(1));
+  }, { assets: true });
+  toast(`Pasted ${clip.ents.length} at the view centre`);
+}
+function rotateSelection(deg) {
+  const sel = selEnts();
+  if (!sel.length) return;
+  mutate(() => {
+    const ents = withChildren(sel).map(i => scene().entities[i]);
+    // Rotate the group (and children) around the primary entity, so arrangements stay intact.
+    const piv = ents[0].pos, a = deg * Math.PI / 180, cs = Math.cos(a), sn = Math.sin(a);
+    for (const e of ents) {
+      e.rot = [e.rot[0], (((e.rot[1] + deg) % 360) + 360) % 360, e.rot[2]];
+      const dx = e.pos[0] - piv[0], dz = e.pos[2] - piv[2];
+      e.pos = [Math.round(piv[0] + dx * cs + dz * sn), e.pos[1], Math.round(piv[2] - dx * sn + dz * cs)];
+    }
+  });
+}
+function toggleFlag(flag) {
+  const sel = selEnts();
+  if (!sel.length) return;
+  const on = !scene().entities[sel[0]][flag];
+  mutate(() => sel.forEach(i => scene().entities[i][flag] = on));
+  if (on) { S.sel = { kind: "scene", idx: -1 }; S.multi.clear(); refreshUI(); }
+  toast(`${sel.length} ${flag === "locked" ? (on ? "locked" : "unlocked") : (on ? "hidden in editor (Alt+H shows all)" : "shown")}`);
+}
+function unhideAll() { mutate(() => scene().entities.forEach(e => { delete e.editorHidden; })); }
+function alignSelection(axis) {
+  const sel = selEnts(), ents = scene().entities;
+  if (sel.length < 2) return;
+  mutate(() => sel.forEach(i => ents[i].pos[axis] = ents[sel[0]].pos[axis]));
+}
+function nudge(key, mul) {
+  const sel = selEnts();
+  if (!sel.length) return;
+  const st = Math.max(snapSize(), 1) * mul;
+  // Arrow keys move relative to the camera's facing, snapped to the nearest world axis.
+  const yaw = S.cam.yaw, fwd = Math.abs(Math.sin(yaw)) > Math.abs(Math.cos(yaw)) ? [Math.sign(Math.sin(yaw)), 0] : [0, Math.sign(Math.cos(yaw))];
+  const fx = fwd[0], fz = -fwd[1];                    // engine +z = editor -z
+  const right = [-fz, fx];
+  const d = { ArrowUp: [fx, 0, fz], ArrowDown: [-fx, 0, -fz], ArrowRight: [right[0], 0, right[1]], ArrowLeft: [-right[0], 0, -right[1]],
+    PageUp: [0, 1, 0], PageDown: [0, -1, 0] }[key];
+  mutate(() => withChildren(sel).forEach(i => { const e = scene().entities[i]; e.pos = e.pos.map((v, k) => v + d[k] * st); }), { rebuild: false });
+  renderInspector();
+}
+// Put each selected entity on top of the highest solid surface beneath it.
+function dropToFloor() {
+  const sel = selEnts();
+  if (!sel.length) return;
+  mutate(() => {
+    for (const i of sel) {
+      const cs = compileScene(scene(), S.project.meshes), d = cs.ents[i];
+      const bottom = d.y + d.by + d.hy;
+      let best = null;
+      cs.ents.forEach((o, j) => {
+        if (j === i) return;
+        if (!(o.flags & 1) && o.behavior !== B.MOVER) return;
+        if (Math.abs(d.x + d.bx - (o.x + o.bx)) >= d.hx + o.hx || Math.abs(d.z + d.bz - (o.z + o.bz)) >= d.hz + o.hz) return;
+        const top = o.y + o.by - o.hy;
+        if (top >= bottom - 8 && (best === null || top < best)) best = top;
+      });
+      const e = scene().entities[i];
+      if (best !== null) e.pos[1] -= best - bottom;          // engine y is down
+      else e.pos[1] = Math.round(e.pos[1] + bottom);         // nothing below: sit on y=0
+    }
+  });
+}
+function viewPreset(k, opposite) {
+  const c = S.cam;
+  if (k === "1") { c.yaw = opposite ? 0 : Math.PI; c.pitch = 0.12; }
+  if (k === "3") { c.yaw = opposite ? -Math.PI / 2 : Math.PI / 2; c.pitch = 0.12; }
+  if (k === "7") { c.pitch = 1.45; }
+  S.needsRender = true;
+}
+function playFromHere() {
+  const t = S.cam.target;
+  startPlay(false, [Math.round(t[0]), Math.round(t[1]) - 120, Math.round(t[2])]);
+  toast("Playing from the view centre");
+}
+
+// Modal dialog
+function showModal(...content) {
+  const m = $("#modal"), b = $("#modalBody");
+  b.innerHTML = ""; b.append(...content, el("div", { class: "row" }, el("button", { onclick: closeModal }, "Close")));
+  m.hidden = false;
+}
+function closeModal() { $("#modal").hidden = true; }
+function showHelp() {
+  const rows = [
+    ["Click / Ctrl-click", "Select / add or remove (viewport and list)"], ["Shift-click (list)", "Select a range"], ["Ctrl+A, Esc", "Select all, deselect"],
+    ["Drag", "Move selection on the ground plane"], ["Shift+drag", "Move up/down"],
+    ["Arrows, PgUp/PgDn", "Nudge by snap size (Shift = ×4)"], ["R / Shift+R", "Rotate 90° / −90°"],
+    ["End", "Drop onto the surface below"], ["Ctrl+D", "Duplicate"], ["Ctrl+C / X / V", "Copy / cut / paste (works across projects)"],
+    ["Del", "Delete"], ["H / Alt+H", "Hide selection in the editor / show all"], ["L", "Lock (unclickable)"],
+    ["F / Home", "Focus selection / frame the scene"], ["1 / 3 / 7 (Ctrl = opposite)", "Front / side / top view"],
+    ["Right-drag, Middle-drag, Wheel", "Orbit, pan, zoom"],
+    ["P / Shift+P", "Play scene / play from the view centre"], ["Ctrl+S, Ctrl+Z / Ctrl+Y", "Save, undo / redo"],
+    ["In play: Arrows/WASD, Space, Q/E, Enter, Esc", "Move, jump (✕), camera (L1/R1), start, stop"],
+    ["In play: K, U, I, Z / C, Backspace", "○, □, △, L2 / R2, Select (for scripts)"],
+    ["Drag in the entity list", "Drop onto another entity to make it a child; onto empty space to unparent"],
+    ["Script editor: Tab / Shift+Tab, Ctrl+/", "Indent / dedent, comment lines"],
+  ];
+  showModal(el("h3", {}, "Keyboard shortcuts"),
+    el("table", { class: "keys" }, rows.map(([k, v]) => el("tr", {}, el("td", {}, el("kbd", {}, k)), el("td", {}, v)))));
+}
+
+// Problems panel
+function updateProblems() {
+  try { S.problems = validateProject(S.project); } catch (e) { S.problems = [{ level: "error", msg: "Validator crashed: " + e.message }]; }
+  for (const sc of S.project.scripts || []) {
+    const r = S.scriptRes.get(sc.name);
+    if (r && r.src === sc.source && !r.ok) for (const er of r.errors) S.problems.unshift({ level: "error", msg: `Script "${sc.name}" line ${er.line}: ${er.msg}`, script: sc.name, line: er.line });
+  }
+  const errs = S.problems.filter(p => p.level === "error").length, warns = S.problems.filter(p => p.level === "warn").length;
+  const b = $("#btnProblems");
+  b.textContent = errs ? `✖ ${errs} error${errs > 1 ? "s" : ""}${warns ? `, ${warns} warning${warns > 1 ? "s" : ""}` : ""}` : warns ? `⚠ ${warns} warning${warns > 1 ? "s" : ""}` : `✔ No problems`;
+  b.className = errs ? "bad" : warns ? "warn" : "good";
+  if (!$("#problemsPanel").hidden) renderProblems();
+}
+function renderProblems() {
+  const ul = $("#problemList");
+  ul.innerHTML = "";
+  if (!S.problems.length) ul.append(el("li", {}, "Nothing to report — ready to build."));
+  for (const pr of S.problems) {
+    ul.append(el("li", { class: pr.level, onclick: () => gotoProblem(pr) },
+      el("span", { class: "lvl" }, { error: "✖", warn: "⚠", info: "ℹ" }[pr.level]),
+      pr.scene !== undefined && pr.scene !== S.scene ? el("span", { class: "tag" }, `scene ${pr.scene + 1}`) : null, pr.msg));
+  }
+}
+function gotoProblem(pr) {
+  if (pr.script !== undefined) return openScript(pr.script, pr.line);
+  if (pr.scene !== undefined && pr.scene !== S.scene) { S.scene = pr.scene; frameScene(); }
+  if (pr.entity !== undefined) { select("entity", pr.entity); focusSelected(); }
+  else if (pr.mesh !== undefined) { switchTab("assets"); select("mesh", pr.mesh); }
+  else if (pr.texture !== undefined) { switchTab("assets"); select("texture", pr.texture); }
+  else if (pr.sound !== undefined) { switchTab("audio"); select("sound", pr.sound); }
+  else if (pr.game) select("game", -1);
+  else select("scene", -1);
+}
+function switchTab(name) {
+  $$(".tabs button").forEach(x => x.classList.toggle("active", x.dataset.tab === name));
+  $$(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + name));
+}
+
+// Project files
+async function saveAs() {
+  const name = prompt("Save a copy as (letters, numbers, - and _):", S.name + "-copy");
+  if (!name) return;
+  if (!/^[A-Za-z0-9_\- ]{1,48}$/.test(name)) return alert("Invalid name");
+  const names = await api("/api/projects");
+  if (names.includes(name) && !confirm(`"${name}" exists. Overwrite it?`)) return;
+  const old = S.name;
+  S.name = name; S.project.name = name;
+  await saveProject();
+  localStorage.removeItem("psxforge.autosave." + old);
+  await refreshProjectList();
+}
+function downloadProject() {
+  const blob = new Blob([JSON.stringify(S.project, null, 1)], { type: "application/json" });
+  const a = el("a", { href: URL.createObjectURL(blob), download: `${S.name}.psxforge.json` });
+  document.body.append(a); a.click(); a.remove();
+}
+async function importProject(file) {
+  let proj;
+  try { proj = JSON.parse(await file.text()); } catch { return alert("Not a valid project file."); }
+  if (!proj.scenes || !proj.meshes) return alert("That file isn't a PSXForge project.");
+  proj.textures ||= [];
+  const name = prompt("Import as project name:", (proj.name || file.name.replace(/\..*$/, "")).replace(/[^A-Za-z0-9_\- ]/g, "").slice(0, 48) || "imported");
+  if (!name || !/^[A-Za-z0-9_\- ]{1,48}$/.test(name)) return;
+  if (S.dirty && !confirm("Discard unsaved changes?")) return;
+  await api("/api/project/" + encodeURIComponent(name), proj);
+  S.dirty = false;
+  await refreshProjectList();
+  await openProject(name);
+}
+
+// ------------------------------------------------------------------ build --
+let polling = null;
+async function runBuild(kind, run = false) {
+  try {
+    await saveProject();
+    $("#logPanel").hidden = false; layoutViewport();
+    $("#log").textContent = kind === "build" ? "Building PS1 executable...\n" : "Exporting...\n";
+    $("#downloads").innerHTML = "";
+    await api(`/api/${kind}/${encodeURIComponent(S.name)}`, S.project);
+    clearInterval(polling);
+    polling = setInterval(async () => {
+      const j = await api(`/api/build/${encodeURIComponent(S.name)}/log`);
+      const log = $("#log");
+      log.textContent = j.log.join("\n");
+      log.scrollTop = log.scrollHeight;
+      if (j.done) {
+        clearInterval(polling);
+        const d = $("#downloads");
+        d.innerHTML = "";
+        if (j.ok) {
+          for (const f of j.files) d.append(el("a", { href: `/api/download/${encodeURIComponent(S.name)}/${encodeURIComponent(f)}` }, f));
+          d.append(el("a", { href: `/api/download/${encodeURIComponent(S.name)}/source.zip` }, "source.zip"));
+          if (kind === "build" && S.emulator) d.append(el("button", { onclick: () => runEmulator() }, "▶ Run in emulator"));
+          if (run) runEmulator();
+          else toast(kind === "build" ? "Build finished — download the .bin/.cue or .exe" : "Exported");
+        } else toast("Build failed — see log", 4000);
+      }
+    }, 400);
+  } catch (e) { toast("Error: " + e.message, 4000); }
+}
+
+async function runEmulator() {
+  try { await api(`/api/run/${encodeURIComponent(S.name)}`, {}); toast("Launched " + S.emulator); }
+  catch (e) { toast("Couldn't launch the emulator: " + e.message, 5000); }
+}
+async function checkSDK() {
+  try {
+    const s = await api("/api/status");
+    S.emulator = s.emulator;
+    $("#btnBuildRun").hidden = !(s.sdk && s.emulator);
+    $("#btnBuildRun").title = s.emulator ? `Build, then open the disc in ${s.emulator}` : "";
+    $("#sdkStatus").innerHTML = s.sdk
+      ? `<span class="ok">●</span> PSn00bSDK ready (${s.target})`
+      : `<span class="bad">●</span> PSn00bSDK not found — Build disabled, Export works`;
+    $("#btnBuild").disabled = !s.sdk;
+  } catch { $("#sdkStatus").textContent = "server offline"; }
+}
+
+// ------------------------------------------------------------- scene tree --
+// Parents are referenced by name (entity.parent); positions stay in world space.
+function parentIdx(ents, i) {
+  const pn = ents[i].parent;
+  if (!pn || ents[i].behavior === "player") return -1;
+  const j = ents.findIndex(x => x.name === pn);
+  return j === i ? -1 : j;
+}
+// Every descendant of the given entities (not the entities themselves).
+function descendants(ents, roots) {
+  const rs = new Set(roots), out = new Set();
+  ents.forEach((_, i) => {
+    if (rs.has(i)) return;
+    let j = parentIdx(ents, i), guard = 0;
+    while (j >= 0 && guard++ <= MAX_DEPTH) { if (rs.has(j)) { out.add(i); break; } j = parentIdx(ents, j); }
+  });
+  return out;
+}
+const withChildren = idxs => [...new Set([...idxs, ...descendants(scene().entities, idxs)])];
+
+function reparent(idxs, target) {
+  const ents = scene().entities;
+  const ok = idxs.filter(i => i !== target && ents[i].behavior !== "player" && !descendants(ents, [i]).has(target));
+  if (!ok.length) { toast(target >= 0 ? "Can't put an object inside itself or its own children." : "Nothing to move."); return; }
+  if (target >= 0 && ents.filter(x => x.name === ents[target].name).length > 1) toast(`Several objects are named "${ents[target].name}": rename it so children find the right parent.`, 3500);
+  mutate(() => ok.forEach(i => { if (target >= 0) ents[i].parent = ents[target].name; else delete ents[i].parent; }));
+  if (target >= 0) S.collapsed.delete(S.scene + ":" + ents[target].name);
+}
+function renameEntity(e, v) {
+  const old = e.name, ents = scene().entities;
+  e.name = v;
+  if (!old || old === v || ents.some(x => x !== e && x.name === old)) return;
+  for (const x of ents) {
+    if (x.parent === old) x.parent = v;
+    for (const a of x.actions || []) if (a.target === old) a.target = v;
+  }
+}
+
+function renderEntityTree() {
+  const list = $("#entityList"), ents = scene().entities;
+  list.innerHTML = "";
+  const filt = ($("#entityFilter").value || "").toLowerCase();
+  const rows = [];
+  if (filt) {
+    ents.forEach((e, i) => { if (e.name.toLowerCase().includes(filt) || e.behavior.includes(filt) || (e.script || "").toLowerCase().includes(filt)) rows.push([i, 0, false]); });
+  } else {
+    const kids = ents.map(() => []), roots = [], seen = new Set();
+    ents.forEach((_, i) => { const p = parentIdx(ents, i); (p >= 0 ? kids[p] : roots).push(i); });
+    const visit = (i, d) => {
+      if (seen.has(i)) return;
+      seen.add(i);
+      const closed = S.collapsed.has(S.scene + ":" + ents[i].name);
+      rows.push([i, d, kids[i].length ? (closed ? "closed" : "open") : false]);
+      if (!closed) kids[i].forEach(k => visit(k, d + 1));
+      else descendants(ents, [i]).forEach(k => seen.add(k));
+    };
+    roots.forEach(i => visit(i, 0));
+    ents.forEach((_, i) => { if (!seen.has(i)) visit(i, 0); });   // cycles: show them flat
+  }
+  for (const [i, depth, twist] of rows) {
+    const e = ents[i];
+    const [, color] = BEH_INFO[e.behavior] || BEH_INFO.static;
+    const icon = (on, txt, title, flag) => el("span", { class: "icon" + (on ? " on" : ""), title,
+      onclick: ev => { ev.stopPropagation(); mutate(() => { e[flag] = !e[flag]; }); } }, txt);
+    const li = el("li", { class: (isSel(i) ? "sel" : "") + (e.editorHidden ? " ghost" : ""), draggable: "true",
+      style: depth ? `padding-left:${6 + depth * 14}px` : null,
+      onclick: ev => select("entity", i, ev.ctrlKey || ev.metaKey, ev.shiftKey),
+      ondblclick: () => { select("entity", i); focusSelected(); },
+      ondragstart: ev => { S.dragEnts = isSel(i) ? selEnts() : [i]; ev.dataTransfer.setData("text/plain", e.name); ev.dataTransfer.effectAllowed = "move"; },
+      ondragend: () => { S.dragEnts = null; },
+      ondragover: ev => { if (S.dragEnts) { ev.preventDefault(); ev.stopPropagation(); li.classList.add("drop-into"); } },
+      ondragleave: () => li.classList.remove("drop-into"),
+      ondrop: ev => { ev.preventDefault(); ev.stopPropagation(); li.classList.remove("drop-into"); if (S.dragEnts) reparent(S.dragEnts, i); S.dragEnts = null; } },
+      el("span", { class: "twist", onclick: ev => {
+        if (!twist) return;
+        ev.stopPropagation();
+        const k = S.scene + ":" + e.name;
+        S.collapsed.has(k) ? S.collapsed.delete(k) : S.collapsed.add(k);
+        renderEntityTree();
+      } }, twist === "open" ? "▾" : twist === "closed" ? "▸" : ""),
+      el("span", { class: "dot", style: `background:${color}` }), el("span", { class: "nm" }, e.name),
+      e.script ? el("span", { class: "scr", title: "Script: " + e.script }, "📜") : null,
+      el("span", { class: "tag" }, e.behavior),
+      icon(e.editorHidden, e.editorHidden ? "◌" : "◉", "Hide in editor (H)", "editorHidden"),
+      icon(e.locked, e.locked ? "🔒" : "·", "Lock: can't be clicked in the viewport (L)", "locked"));
+    list.append(li);
+  }
+}
+
+function parentField(e, idx) {
+  if (e.behavior === "player") return el("div", { class: "help" }, "The player can't have a parent (but other objects can be children of the player).");
+  const ents = scene().entities, desc = descendants(ents, [idx]);
+  const opts = [["", "(none — top level)"]];
+  ents.forEach((x, i) => { if (i !== idx && !desc.has(i)) opts.push([x.name, x.name]); });
+  if (e.parent && !opts.some(o => o[0] === e.parent)) opts.push([e.parent, e.parent + " (missing!)"]);
+  return el("div", {},
+    field("Parent", el("select", { onchange: ev => { const v = ev.target.value; mutate(() => { if (v) e.parent = v; else delete e.parent; }); } },
+      opts.map(([v, l]) => el("option", { value: v, selected: v === (e.parent || "") }, l)))),
+    el("div", { class: "help" }, "Children follow their parent as it moves and turns, in Play and on the PS1. Drag entities in the list to reparent."));
+}
+
+// ---------------------------------------------------------------- scripts --
+const scriptList = () => S.project.scripts || [];
+const scriptByName = n => scriptList().find(s => s.name === n);
+const soundNames = () => resolveSounds(S.project).sounds.map(s => s.name);
+let codeEd = null, compileTimer = null, varSig = "";
+
+function resetScriptUI() {
+  S.openScripts = []; S.scriptRes.clear(); S.scriptVars.clear(); S.collapsed.clear();
+  showCenter(null);
+}
+async function compileProject() {
+  const list = scriptList().map(s => ({ name: s.name, source: s.source || "" }));
+  if (!list.length) return [];
+  const res = await compileScripts(list, soundNames());
+  res.forEach((r, i) => {
+    r.src = list[i].source;
+    S.scriptRes.set(r.name, r);
+    if (r.ok) S.scriptVars.set(r.name, r.vars);
+  });
+  return res;
+}
+function scheduleScriptCompile(delay = 300) {
+  clearTimeout(compileTimer);
+  compileTimer = setTimeout(async () => {
+    try { await compileProject(); } catch { $("#scriptStatus").textContent = "compiler unreachable (is server.py running?)"; return; }
+    refreshScriptViews();
+  }, delay);
+}
+function refreshScriptViews() {
+  renderCenterTabs(); renderScriptList(); updateScriptPane(); updateProblems();
+  // exported vars changed: refresh the inspector (unless the user is typing in it)
+  const sig = JSON.stringify([...S.scriptVars].map(([n, v]) => [n, v.filter(x => x.export)]));
+  if (sig !== varSig) { varSig = sig; if (!$("#inspector").contains(document.activeElement)) renderInspector(); }
+}
+
+function renderCenterTabs() {
+  const bar = $("#centerTabs");
+  bar.innerHTML = "";
+  if (!S.openScripts.length) { bar.hidden = true; return; }
+  bar.hidden = false;
+  const tab = (label, active, onclick, onclose, bad) => el("div", { class: "ctab" + (active ? " active" : "") + (bad ? " bad" : ""), onclick,
+    onauxclick: ev => { if (ev.button === 1 && onclose) { ev.preventDefault(); onclose(); } } },
+    label, onclose ? el("span", { class: "x", title: "Close", onclick: ev => { ev.stopPropagation(); onclose(); } }, "✕") : null);
+  bar.append(tab("🎬 Scene", S.centerTab === null, () => showCenter(null)));
+  for (const n of S.openScripts) {
+    const r = S.scriptRes.get(n), sc = scriptByName(n);
+    bar.append(tab("📜 " + n, S.centerTab === n, () => showCenter(n), () => closeScript(n), r && sc && r.src === sc.source && !r.ok));
+  }
+}
+function showCenter(name) {
+  if (name !== null && !scriptByName(name)) name = null;
+  S.centerTab = name;
+  S.openScripts = S.openScripts.filter(n => scriptByName(n));
+  $("#scriptPane").hidden = name === null;
+  $("#viewportWrap").hidden = name !== null;
+  renderCenterTabs(); renderScriptList();
+  if (name === null) layoutViewport();
+  else updateScriptPane(true);
+}
+function openScript(name, line) {
+  if (!scriptByName(name)) return;
+  if (S.game) stopPlay();
+  if (!S.openScripts.includes(name)) S.openScripts.push(name);
+  showCenter(name);
+  if (line) codeEd.gotoLine(line); else codeEd.focus();
+}
+function closeScript(name) {
+  S.openScripts = S.openScripts.filter(n => n !== name);
+  if (S.centerTab === name) showCenter(S.openScripts.at(-1) ?? null); else renderCenterTabs();
+}
+function onScriptInput(text) {
+  const sc = scriptByName(S.centerTab);
+  if (!sc) return;
+  // one undo step per burst of typing
+  if (!S.scriptEditGroup) { S.undo.push(snapshot()); if (S.undo.length > 120) S.undo.shift(); S.redo.length = 0; }
+  clearTimeout(S.scriptEditGroup);
+  S.scriptEditGroup = setTimeout(() => { S.scriptEditGroup = null; }, 1200);
+  sc.source = text;
+  S.dirty = true; updateTitle(); scheduleAutosave();
+  const st = $("#scriptStatus"); st.className = "dim"; st.textContent = "checking…";
+  scheduleScriptCompile(350);
+}
+function updateScriptPane(load = false) {
+  const name = S.centerTab;
+  if (name === null) return;
+  const sc = scriptByName(name);
+  if (!sc) return showCenter(null);
+  if (!codeEd) codeEd = new CodeEditor($("#codeHost"), { onInput: onScriptInput });
+  if (load || codeEd.value !== (sc.source || "")) codeEd.setValue(sc.source || "");
+  $("#scriptTitle").textContent = "📜 " + name;
+  const r = S.scriptRes.get(name), st = $("#scriptStatus"), ul = $("#scriptErrors");
+  if (!r || r.src !== sc.source) { st.className = "dim"; st.textContent = "checking…"; return; }
+  const users = S.project.scenes.reduce((a, s2) => a + s2.entities.filter(e => e.script === name).length, 0);
+  if (r.ok) { st.className = "ok"; st.textContent = `✔ compiles · ${r.code.length} bytes · used by ${users} object${users === 1 ? "" : "s"}`; }
+  else { st.className = "bad"; st.textContent = `✖ ${r.errors.length} error${r.errors.length > 1 ? "s" : ""}`; }
+  codeEd.setErrors(r.errors);
+  ul.innerHTML = "";
+  for (const er of r.errors) ul.append(el("li", { onclick: () => codeEd.gotoLine(er.line, er.col) }, `✖ line ${er.line}: ${er.msg}`));
+  for (const w of r.warnings || []) ul.append(el("li", { class: "warn", onclick: () => codeEd.gotoLine(w.line, w.col) }, `⚠ line ${w.line}: ${w.msg}`));
+}
+function renderScriptList() {
+  const ul = $("#scriptList");
+  if (!ul || !S.project) return;
+  ul.innerHTML = "";
+  for (const sc of scriptList()) {
+    const r = S.scriptRes.get(sc.name), bad = r && r.src === sc.source && !r.ok;
+    const users = S.project.scenes.reduce((a, s2) => a + s2.entities.filter(e => e.script === sc.name).length, 0);
+    ul.append(el("li", { class: S.centerTab === sc.name ? "sel" : "", onclick: () => openScript(sc.name), title: bad ? "Has errors" : "" },
+      el("span", { class: "scr" }, bad ? "✖" : "📜"), el("span", { class: "nm" }, sc.name),
+      el("span", { class: "tag" }, `${users} obj`),
+      el("span", { class: "icon", title: "Rename", onclick: ev => { ev.stopPropagation(); renameScript(sc.name); } }, "✎"),
+      el("span", { class: "icon", title: "Delete", onclick: ev => { ev.stopPropagation(); deleteScript(sc.name); } }, "🗑")));
+  }
+  if (!scriptList().length) ul.append(el("li", { class: "ghost" }, "No scripts yet"));
+}
+function cleanScriptName(n) { return String(n || "").trim().replace(/[^A-Za-z0-9_ \-]/g, "").slice(0, 32); }
+function newScript(attach = null) {
+  const base = attach ? cleanScriptName(scene().entities[attach[0]].name.replace(/ \d+$/, "")).toLowerCase().replace(/ /g, "_") : "script";
+  let name = base, n = 2;
+  while (scriptByName(name)) name = `${base}_${n++}`;
+  name = cleanScriptName(prompt("Name of the new script:", name));
+  if (!name) return renderInspector();
+  if (scriptByName(name)) { alert(`There is already a script called "${name}".`); return renderInspector(); }
+  mutate(() => {
+    (S.project.scripts ||= []).push({ name, source: SCRIPT_TEMPLATE(name) });
+    if (attach) for (const i of attach) scene().entities[i].script = name;
+  });
+  scheduleScriptCompile(0);
+  openScript(name);
+}
+function renameScript(old) {
+  const name = cleanScriptName(prompt("Rename script:", old));
+  if (!name || name === old) return;
+  if (scriptByName(name)) return alert(`There is already a script called "${name}".`);
+  mutate(() => {
+    scriptByName(old).name = name;
+    for (const s2 of S.project.scenes) for (const e of s2.entities) if (e.script === old) e.script = name;
+  });
+  S.openScripts = S.openScripts.map(n => n === old ? name : n);
+  if (S.centerTab === old) S.centerTab = name;
+  S.scriptRes.delete(old); S.scriptVars.delete(old);
+  showCenter(S.centerTab); scheduleScriptCompile(0);
+}
+function deleteScript(name) {
+  const users = S.project.scenes.reduce((a, s2) => a + s2.entities.filter(e => e.script === name).length, 0);
+  if (!confirm(users ? `Delete script "${name}"? ${users} object${users > 1 ? "s" : ""} will lose it.` : `Delete script "${name}"?`)) return;
+  mutate(() => {
+    S.project.scripts = scriptList().filter(s2 => s2.name !== name);
+    for (const s2 of S.project.scenes) for (const e of s2.entities) if (e.script === name) { delete e.script; delete e.vars; }
+  });
+  closeScript(name);
+}
+
+// Inspector: script picker + exported variables. ents = indices (several for multi-select).
+function scriptSection(e, idxs) {
+  const ents = idxs.map(i => scene().entities[i]);
+  const cur = e ? (e.script || "") : (ents.every(x => (x.script || "") === (ents[0].script || "")) ? ents[0].script || "" : "__mixed");
+  const opts = [...(cur === "__mixed" ? [["__mixed", "(mixed)"]] : []), ["", "(none)"], ...scriptList().map(s2 => [s2.name, s2.name]), ["__new", "+ New script…"]];
+  const box = el("div", {},
+    field("Script", el("select", { onchange: ev => {
+      const v = ev.target.value;
+      if (v === "__new") return newScript(idxs);
+      if (v === "__mixed") return;
+      mutate(() => ents.forEach(x => { if (v) { if (x.script !== v) delete x.vars; x.script = v; } else { delete x.script; delete x.vars; } }));
+    } }, opts.map(([v, l]) => el("option", { value: v, selected: v === cur }, l)))));
+  if (!e || !e.script) {
+    if (e) box.append(el("div", { class: "help" }, "Attach a script to give this object custom behaviour (runs next to its behaviour)."));
+    return box;
+  }
+  const sc = scriptByName(e.script);
+  if (!sc) { box.append(el("div", { class: "help" }, `Script "${e.script}" doesn't exist any more.`)); return box; }
+  const r = S.scriptRes.get(e.script), vars = S.scriptVars.get(e.script);
+  if (r && r.src === sc.source && !r.ok) box.append(el("div", { class: "help", style: "color:var(--red)" }, "This script has errors; open it to fix them."));
+  if (!vars) { box.append(el("div", { class: "help" }, "Compiling…")); scheduleScriptCompile(0); }
+  else {
+    const ex = vars.filter(v => v.export);
+    for (const v of ex) {
+      const over = e.vars && Object.prototype.hasOwnProperty.call(e.vars, v.name);
+      box.append(el("div", { class: "varrow" }, el("span", { title: `export var ${v.name} = ${v.default}` }, v.name),
+        el("input", { type: "number", step: 1, value: over ? e.vars[v.name] : v.default, class: over ? "over" : "", title: over ? "Set for this object" : "Script default",
+          onchange: ev => mutate(() => { (e.vars ||= {})[v.name] = Math.trunc(+ev.target.value || 0); }) }),
+        over ? el("button", { title: "Back to the script's default", onclick: () => mutate(() => { delete e.vars[v.name]; if (!Object.keys(e.vars).length) delete e.vars; }) }, "↺") : el("span")));
+    }
+    if (!ex.length) box.append(el("div", { class: "help" }, "Values declared with “export var” in the script can be set per object here."));
+  }
+  box.append(el("div", { class: "row" }, el("button", { onclick: () => openScript(e.script) }, "Open script")));
+  return box;
+}
+
+function renderApiPanel() {
+  const ref = reference(), p = $("#apiPanel");
+  if (!ref || !p) return;
+  p.innerHTML = "";
+  const ins = txt => {
+    if (!codeEd || S.centerTab === null) return;
+    const ta = codeEd.ta;
+    codeEd.insert(txt, ta.selectionStart, ta.selectionEnd);
+    ta.focus();
+  };
+  const sect = (title, items) => { p.append(el("div", { class: "sub" }, title)); items.forEach(x => p.append(x)); };
+  sect("Callbacks", ref.callbacks.map(c => el("div", { class: "api", title: "Insert", onclick: () => ins(`func ${c}(${c.startsWith("_on") ? "other" : ""}):\n    pass\n`) }, `func ${c}()`,
+    el("small", {}, { _ready: "once, when the stage starts", _process: "every frame", _on_enter: "player starts touching", _on_exit: "player stops touching", _on_interact: "player presses ✕ while touching" }[c] || ""))));
+  sect("Functions", Object.entries(ref.builtins).map(([n, doc]) => el("div", { class: "api", onclick: () => ins(n + "(") }, n, el("small", {}, doc))));
+  sect("Object properties", Object.entries(ref.props).map(([n, rw]) => el("div", { class: "api", onclick: () => ins(n) }, n, el("small", {}, rw ? "read / write · self or obj." + n : "read only"))));
+  sect("Game values", Object.entries(ref.globals).map(([n, rw]) => el("div", { class: "api", onclick: () => ins(n) }, n, el("small", {}, rw ? "read / write" : "read only"))));
+  sect("Constants", [el("div", { class: "api" }, ref.constants.join(" "))]);
+}
+
+function showScriptReference() {
+  const ref = reference();
+  const code = t => el("pre", {}, t);
+  showModal(el("div", { class: "refdoc" },
+    el("h3", {}, "PSXScript reference"),
+    el("p", { class: "help" }, "A small Python/GDScript-style language compiled to bytecode. The same bytecode runs in Play mode and in the PS1 runtime's VM. Numbers are whole 32-bit integers (no floats): positions are in world units, angles in degrees, sin/cos return −4096…4096 (ONE)."),
+    code(`# variables kept per object. "export" ones show in the Inspector
+export var speed = 3
+var timer = 0
+var door = null
+
+func _ready():
+    door = find("Door")            # look up another object by name
+
+func _process():
+    timer += 1
+    ry += speed                    # spin (degrees per frame)
+    y = start_y + sin(timer * 4) * 20 / ONE
+    if pressed(CROSS) and touching(self, player):
+        message("THE DOOR OPENS")
+        door.active = false
+
+func _on_enter(other):            # other == the player
+    score += 10
+    play_sound("coin")
+    destroy(self)`),
+    el("p", { class: "help" }, "Control flow: if / elif / else, while, for i in range(n) or range(a, b), break, continue, return, pass. Operators: + − * / % (integer), == != < <= > >=, and or not, & | ^ << >> ~. Write obj.prop to use another object's properties; self is this object, player is the player."),
+    ref ? el("table", {}, Object.entries(ref.builtins).map(([n, d]) => el("tr", {}, el("td", {}, n), el("td", {}, d)))) : el("p", {}, "(start server.py to see the function list)"),
+    ref ? el("p", { class: "help" }, "Properties: " + Object.keys(ref.props).join(", ") + ". Game values: " + Object.keys(ref.globals).join(", ") + ". Pad buttons for btn()/pressed(): " + ref.constants.filter(c => /^[A-Z][A-Z0-9]+$/.test(c) && c !== "ONE").join(", ") + ".") : null));
+}
+
+// ---------------------------------------------------------------- console --
+function consoleLog(text, kind = "print") {
+  const pre = $("#console");
+  while (pre.childElementCount > 500) pre.firstChild.remove();
+  const m = kind === "error" && /in '(.+?)' line (\d+)/.exec(text);
+  pre.append(el("div", { class: kind, style: m ? "cursor:pointer" : null, title: m ? "Open the script at this line" : null,
+    onclick: m ? () => openScript(m[1], +m[2]) : null }, text));
+  pre.scrollTop = pre.scrollHeight;
+  if (kind !== "info") S.consoleCount++;
+  const b = $("#btnConsole");
+  b.textContent = S.consoleCount ? `Console (${S.consoleCount})` : "Console";
+  if (kind === "error") b.className = "err"; else if (kind === "print" && b.className !== "err") b.className = "has";
+  if ((kind === "error" || (kind === "print" && !S.printedThisRun)) && $("#consolePanel").hidden) { $("#consolePanel").hidden = false; layoutViewport(); }
+  if (kind === "print") S.printedThisRun = true;
+}
+function consoleClear() {
+  $("#console").innerHTML = ""; S.consoleCount = 0;
+  const b = $("#btnConsole"); b.textContent = "Console"; b.className = "";
+}
+
+// ------------------------------------------------------------------ wiring --
+function wire() {
+  $$(".tabs button").forEach(b => b.onclick = () => {
+    $$(".tabs button").forEach(x => x.classList.toggle("active", x === b));
+    $$(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + b.dataset.tab));
+  });
+  $("#btnNew").onclick = newProject;
+  $("#btnSave").onclick = saveProject;
+  $("#btnUndo").onclick = undo;
+  $("#btnRedo").onclick = redo;
+  $("#btnPlay").onclick = () => S.game ? stopPlay() : startPlay();
+  $("#btnBuild").onclick = () => runBuild("build");
+  $("#btnExport").onclick = () => runBuild("export");
+  $("#btnBuildRun").onclick = () => runBuild("build", true);
+  $("#btnSaveAs").onclick = saveAs;
+  $("#btnDownload").onclick = downloadProject;
+  $("#importFile").onchange = ev => { const f = ev.target.files[0]; ev.target.value = ""; if (f) importProject(f); };
+  $("#btnHelp").onclick = showHelp;
+  $("#modal").onclick = ev => { if (ev.target.id === "modal") closeModal(); };
+  $("#btnProblems").onclick = () => {
+    const pnl = $("#problemsPanel"); pnl.hidden = !pnl.hidden;
+    if (!pnl.hidden) renderProblems();
+    layoutViewport();
+  };
+  $("#btnCloseProblems").onclick = () => { $("#problemsPanel").hidden = true; layoutViewport(); };
+  $("#entityFilter").oninput = () => refreshUI();
+  $("#btnCleanAssets").onclick = () => {
+    const before = [S.project.meshes.length, S.project.textures.length];
+    let removed;
+    mutate(() => { removed = removeUnusedAssets(S.project); S.sel = { kind: "scene", idx: -1 }; }, { assets: true });
+    toast(removed[0] + removed[1] ? `Removed ${removed[0]} meshes and ${removed[1]} textures` : "Nothing unused to remove");
+  };
+  const snapSel = $("#snapSize");
+  snapSel.value = localStorage.getItem("psxforge.snap") || "16";
+  snapSel.onchange = () => localStorage.setItem("psxforge.snap", snapSel.value);
+  $("#btnCloseLog").onclick = () => { $("#logPanel").hidden = true; layoutViewport(); };
+  $("#btnNewScript").onclick = () => newScript();
+  $("#btnScriptRef").onclick = showScriptReference;
+  $("#btnScriptRename").onclick = () => S.centerTab !== null && renameScript(S.centerTab);
+  $("#btnScriptRefToggle").onclick = () => { const a = $("#apiPanel"); a.hidden = !a.hidden; localStorage.setItem("psxforge.api", a.hidden ? "0" : "1"); };
+  $("#apiPanel").hidden = localStorage.getItem("psxforge.api") === "0";
+  $("#btnConsole").onclick = () => { const c = $("#consolePanel"); c.hidden = !c.hidden; layoutViewport(); };
+  $("#btnCloseConsole").onclick = () => { $("#consolePanel").hidden = true; layoutViewport(); };
+  $("#btnClearConsole").onclick = consoleClear;
+  const elist = $("#entityList");
+  elist.addEventListener("dragover", ev => { if (S.dragEnts) { ev.preventDefault(); elist.classList.add("drop-root"); } });
+  elist.addEventListener("dragleave", ev => { if (ev.target === elist) elist.classList.remove("drop-root"); });
+  elist.addEventListener("drop", ev => { ev.preventDefault(); elist.classList.remove("drop-root"); if (S.dragEnts) reparent(S.dragEnts, -1); S.dragEnts = null; });
+  window.addEventListener("keydown", ev => { if (ev.key === "F1") { ev.preventDefault(); showHelp(); } });
+  $("#btnGameSettings").onclick = () => select("game", -1);
+  $("#btnSceneSettings").onclick = () => select("scene", -1);
+  $("#projectSelect").onchange = ev => openProject(ev.target.value);
+  $("#sceneSelect").onchange = ev => { S.scene = +ev.target.value; S.sel = { kind: "scene", idx: -1 }; frameScene(); refreshUI(); };
+  $("#btnAddScene").onclick = () => mutate(() => {
+    const s = newScene(`STAGE ${S.project.scenes.length + 1}`);
+    const g = meshIndexByName("Ground", PRIMITIVES.Ground), h = meshIndexByName("Hero", PRIMITIVES.Hero), f = meshIndexByName("Goal Flag", PRIMITIVES["Goal Flag"]);
+    s.entities = [newEntity("Ground", g, "static", [0, 0, 0]), newEntity("Player", h, "player", [0, 0, 600]), newEntity("Goal", f, "goal", [0, 0, -600])];
+    S.project.scenes.push(s); S.scene = S.project.scenes.length - 1; S.sel = { kind: "scene", idx: -1 };
+  }, { assets: true });
+  $("#accurate").onchange = () => S.needsRender = true;
+
+  const ab = $("#addButtons");
+  for (const label of Object.keys(ADD)) ab.append(el("button", { onclick: () => addEntity(label) }, label));
+  const pb = $("#primButtons");
+  for (const name of Object.keys(PRIMITIVES)) pb.append(el("button", { onclick: () => mutate(() => { S.project.meshes.push(PRIMITIVES[name]()); S.sel = { kind: "mesh", idx: S.project.meshes.length - 1 }; }, { assets: true }) }, "+ " + name));
+
+  $("#objFile").onchange = async ev => {
+    const f = ev.target.files[0]; ev.target.value = "";
+    if (!f) return;
+    try {
+      const m = parseOBJ(await f.text(), f.name.replace(/\.obj$/i, ""));
+      mutate(() => { S.project.meshes.push(m); S.sel = { kind: "mesh", idx: S.project.meshes.length - 1 }; }, { assets: true });
+      toast(`Imported ${m.faces.length} faces (scaled to 160 units)`);
+    } catch (e) { alert("OBJ import failed: " + e.message); }
+  };
+  $("#imgFile").onchange = async ev => {
+    const f = ev.target.files[0]; ev.target.value = "";
+    if (!f) return;
+    if (S.project.textures.length >= 10) return alert("The PS1 build supports up to 10 textures.");
+    const size = +prompt("Texture size (32, 64, 128 or 256):", "64");
+    if (![32, 64, 128, 256].includes(size)) return;
+    const img = new Image();
+    img.onload = () => {
+      const t = imageToTexture(img, f.name.replace(/\.[^.]+$/, ""), size, confirm("Use transparency (alpha → index 0)?"));
+      mutate(() => { S.project.textures.push(t); S.sel = { kind: "texture", idx: S.project.textures.length - 1 }; }, { assets: true });
+    };
+    img.src = URL.createObjectURL(f);
+  };
+  $$("[data-proc]").forEach(b => b.onclick = () => {
+    if (S.project.textures.length >= 10) return alert("The PS1 build supports up to 10 textures.");
+    const kind = b.dataset.proc;
+    mutate(() => { S.project.textures.push(proceduralTexture(kind[0].toUpperCase() + kind.slice(1), kind)); S.sel = { kind: "texture", idx: S.project.textures.length - 1 }; }, { assets: true });
+  });
+
+  $("#btnAddSfx").onclick = () => addSound({ name: "sfx", kind: "sfx", wave: "square", freq: 440, freqEnd: 880, dur: 0.2, attack: 0.005, volume: 90 });
+  $("#btnAddMelody").onclick = () => addSound({ name: "music", kind: "melody", wave: "triangle", tempo: 300,
+    notes: "C4 E4 G4 E4 F4 A4 C5 A4 G4 B4 D5 B4 C5:2 - -", volume: 70, loop: true });
+  $("#audioFile").onchange = async ev => {
+    const f = ev.target.files[0]; ev.target.value = "";
+    if (!f) return;
+    try {
+      const snd = await importAudioFile(f);
+      addSound(snd);
+      toast(`Imported ${f.name} (${snd.rate} Hz mono, ${(soundBytes(snd) / 1024).toFixed(0)} KB on the PS1)`);
+    } catch (e) { alert("Audio import failed: " + e.message); }
+  };
+  const muteBtn = $("#btnMute");
+  const syncMute = () => { const m = localStorage.getItem("psxforge.mute") === "1"; muteBtn.textContent = m ? "Unmute play" : "Mute play"; if (S.audio) S.audio.muted = m; };
+  muteBtn.onclick = () => { localStorage.setItem("psxforge.mute", localStorage.getItem("psxforge.mute") === "1" ? "0" : "1"); syncMute(); if (S.audio?.muted) S.audio.music(-1); };
+  syncMute();
+
+  window.addEventListener("resize", layoutViewport);
+  window.addEventListener("beforeunload", ev => { if (S.dirty) { ev.preventDefault(); ev.returnValue = ""; } });
+}
+
+async function init() {
+  wire();
+  try { await loadDefaultSounds(); } catch (e) { toast("Could not load the built-in sounds: " + e.message); }
+  try { await loadReference(); renderApiPanel(); } catch { /* no server: scripts can't be compiled */ }
+  layoutViewport();
+  checkSDK();
+  let names = [];
+  try { names = await refreshProjectList(); } catch (e) { toast("Cannot reach the PSXForge server: " + e.message, 6000); }
+  if (!names.length) {
+    S.project = demoProject(); S.name = "demo";
+    try { await saveProject(); await refreshProjectList(); } catch { /* offline */ }
+    frameScene(); refreshUI(); updateTitle();
+  } else {
+    const last = localStorage.getItem("psxforge.last");
+    await openProject(names.includes(last) ? last : names.includes("demo") ? "demo" : names[0]);
+  }
+  requestAnimationFrame(loop);
+}
+init();

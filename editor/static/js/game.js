@@ -1,0 +1,588 @@
+// PSXForge - play-mode simulation. A direct port of runtime/engine.c game
+// logic (same fixed-point maths, same frame timing) so that testing in the
+// editor behaves like the real PlayStation build. Keep the two in sync.
+import { B, A, SFX, FLAG_SOLID, FLAG_HIDDEN, FLAG_STOMP, FLAG_DISABLED, FLAG_SHADOW, isin, icos, ONE } from "./compile.js";
+import { scriptCall, updateTree, CB } from "./vm.js";
+
+// PS1 pad bits (psxpad.h), used by scripts' btn()/pressed()
+const PAD_BITS = { select: 1 << 0, start: 1 << 3, up: 1 << 4, right: 1 << 5, down: 1 << 6, left: 1 << 7,
+  l2: 1 << 8, r2: 1 << 9, l1: 1 << 10, r1: 1 << 11, triangle: 1 << 12, circle: 1 << 13, cross: 1 << 14, square: 1 << 15 };
+
+const FP = 8, COYOTE = 6, JUMP_BUFFER = 6, SCREEN_W = 320;
+export const ST = { TITLE: 0, PLAY: 1, DEAD: 2, CLEAR: 3, WIN: 4, GAMEOVER: 5, PAUSE: 6 };
+const iabs = Math.abs, imin = Math.min, imax = Math.max;
+const idiv = (a, b) => Math.trunc(a / b);
+const PAUSE_ITEMS = ["RESUME", "RESTART STAGE", "QUIT TO TITLE"];
+
+function iatan2(y, x) {
+  if (x === 0 && y === 0) return 0;
+  const ax = iabs(x), ay = iabs(y);
+  let a;
+  if (ax >= ay) { const r = Math.trunc((ay << 12) / ax); a = (512 * r + ((178 * r) >> 12) * (4096 - r)) >> 12; }
+  else { const r = Math.trunc((ax << 12) / ay); a = 1024 - ((512 * r + ((178 * r) >> 12) * (4096 - r)) >> 12); }
+  if (x < 0) a = 2048 - a;
+  if (y < 0) a = -a;
+  return a & 4095;
+}
+
+export class Game {
+  // opts: { audio: {play(i), music(i)}, sfx: [sound index per SFX event], titleMusic,
+  //         scripts: [prepared scripts (vm.js prepareScript)], log(text, kind) }
+  constructor(project, scenes, startScene = 0, skipTitle = true, opts = {}) {
+    this.project = project;
+    this.scenes = scenes;           // compiled scenes
+    this.audio = opts.audio || null;
+    this.sfxMap = opts.sfx || [];
+    this.titleMusic = opts.titleMusic ?? -1;
+    this.scripts = opts.scripts || [];
+    this.log = opts.log || (() => {});
+    this.printBuf = "";
+    this.vars = new Int32Array(4096);
+    this.rng = 12345;
+    this.padNow = 0; this.padPrev = 0;
+    this.lives = project.lives || 3;
+    this.coins = 0; this.score = 0;
+    this.frame = 0; this.timer = 0;
+    this.prev = {};
+    this.camYaw = 0;
+    this.camEye = [0, 0, 0];
+    this.camAt = [0, 0, 0];
+    this.pendingScene = -1;
+    this.pauseSel = 0;
+    this.hud = { texts: [], box: null, fade: 0 };
+    if (skipTitle) {
+      this.load(startScene);
+      this.snapCamera();
+      this.state = ST.PLAY;
+    } else this.goTitle();
+  }
+
+  // ---- audio
+  playSound(i) { if (this.audio && i >= 0) this.audio.play(i); }
+  sfx(ev) { this.playSound(this.sfxMap[ev] ?? -1); }
+  playMusic(i) { if (this.audio) this.audio.music(i); }
+
+  // ---- scene control
+  load(idx) {
+    if (idx < 0 || idx >= this.scenes.length) idx = 0;
+    this.sceneIdx = idx;
+    const sc = this.scene = this.scenes[idx];
+    this.player = -1; this.collected = 0; this.toCollect = 0; this.keys = 0;
+    this.msgText = null; this.msgTimer = 0;
+    this.ents = sc.ents.map((d, i) => {
+      if (d.behavior === B.PLAYER && this.player < 0) this.player = i;
+      if (d.behavior === B.COLLECT) this.toCollect++;
+      return { x: d.x, y: d.y, z: d.z, dx: 0, dy: 0, dz: 0, rx: d.rx, ry: d.ry, rz: d.rz, t: 0, vy: 0,
+        active: !(d.flags & FLAG_DISABLED), mode: 0, inside: false,
+        hidden: !!(d.flags & FLAG_HIDDEN), sinside: false, noscript: false,
+        x0: d.x, y0: d.y, z0: d.z, ox: d.x, oy: d.y, oz: d.z, pry: d.parent >= 0 ? sc.ents[d.parent].ry : 0 };
+    });
+    if (this.player >= 0) {
+      const d = sc.ents[this.player];
+      this.spawn = [d.x, d.y, d.z];
+      this.px = d.x << FP; this.py = d.y << FP; this.pz = d.z << FP;
+      this.pvx = this.pvy = this.pvz = 0;
+      this.pface = d.ry;
+      this.camYaw = sc.cam_mode >= 2 ? sc.cam_yaw : d.ry;
+    }
+    this.grounded = false; this.groundEnt = -1; this.airTime = 0; this.jumpBuf = 0; this.jumpCut = false;
+    this.timeLeft = sc.time_limit * 60;
+    this.fade = 255;
+    this.playMusic(sc.music);
+    this.vars.fill(0);
+    if (sc.var_init) this.vars.set(sc.var_init.slice(0, 4096));
+    this.rng = 12345 + idx;
+    for (let i = 0; i < this.ents.length; i++) scriptCall(this, i, CB.READY, 0);
+  }
+
+  respawn() {
+    this.px = this.spawn[0] << FP; this.py = this.spawn[1] << FP; this.pz = this.spawn[2] << FP;
+    this.pvx = this.pvy = this.pvz = 0;
+    this.airTime = 0; this.jumpBuf = 0;
+    if (this.scene.time_limit) this.timeLeft = this.scene.time_limit * 60;
+    this.fade = 255;
+  }
+
+  hurt() {
+    if (this.state !== ST.PLAY) return;
+    this.sfx(SFX.HURT);
+    this.lives--;
+    this.state = this.lives > 0 ? ST.DEAD : ST.GAMEOVER;
+    this.timer = 0;
+  }
+
+  clearStage() {
+    if (this.state !== ST.PLAY) return;
+    this.sfx(SFX.CLEAR);
+    this.state = ST.CLEAR;
+    this.timer = 0;
+  }
+
+  addCoins(n) {
+    const before = idiv(this.coins, 100);
+    this.coins += n;
+    if (idiv(this.coins, 100) > before) { this.lives++; this.sfx(SFX["1UP"]); }
+  }
+
+  // ---- collision
+  entBox(i) {
+    const d = this.scene.ents[i], e = this.ents[i];
+    return [e.x + d.bx - d.hx, e.y + d.by - d.hy, e.z + d.bz - d.hz, e.x + d.bx + d.hx, e.y + d.by + d.hy, e.z + d.bz + d.hz];
+  }
+  playerBox() {
+    const d = this.scene.ents[this.player];
+    const x = this.px >> FP, y = this.py >> FP, z = this.pz >> FP;
+    return [x + d.bx - d.hx, y + d.by - d.hy, z + d.bz - d.hz, x + d.bx + d.hx, y + d.by + d.hy, z + d.bz + d.hz];
+  }
+  static overlap(a, b) { return a[0] < b[3] && a[3] > b[0] && a[1] < b[4] && a[4] > b[1] && a[2] < b[5] && a[5] > b[2]; }
+  isSolid(i) {
+    const d = this.scene.ents[i];
+    if (!this.ents[i].active || i === this.player) return false;
+    switch (d.behavior) {
+      case B.MOVER: case B.DOOR: case B.SPRING: case B.FALLING: return true;
+      default: return !!(d.flags & FLAG_SOLID);
+    }
+  }
+
+  moveAxis(axis, delta) {
+    const d = this.scene.ents[this.player];
+    const key = ["px", "py", "pz"][axis];
+    this[key] += delta;
+    for (let i = 0; i < this.ents.length; i++) {
+      if (!this.isSolid(i)) continue;
+      const pb = this.playerBox(), eb = this.entBox(i);
+      if (!Game.overlap(pb, eb)) continue;
+      const off = [d.bx, d.by, d.bz][axis], h = [d.hx, d.hy, d.hz][axis];
+      const lo = eb[axis], hi = eb[axis + 3];
+      if (delta > 0) {
+        this[key] = (lo - off - h) << FP;
+        if (axis === 1) { this.grounded = true; this.groundEnt = i; this.pvy = 0; }
+      } else if (delta < 0) {
+        this[key] = (hi - off + h) << FP;
+        if (axis === 1) this.pvy = 0;
+      }
+    }
+  }
+
+  groundProbe() {
+    const pb = this.playerBox();
+    pb[1] += 1; pb[4] += 1;
+    for (let i = 0; i < this.ents.length; i++) {
+      if (this.isSolid(i) && Game.overlap(pb, this.entBox(i))) { this.grounded = true; this.groundEnt = i; return; }
+    }
+  }
+
+  // Highest solid surface below a point (used for blob shadows)
+  surfaceBelow(x, y, z, r, skip) {
+    let top = null;
+    for (let i = 0; i < this.ents.length; i++) {
+      if (i === skip || !this.isSolid(i)) continue;
+      const eb = this.entBox(i);
+      if (x + r <= eb[0] || x - r >= eb[3] || z + r <= eb[2] || z - r >= eb[5]) continue;
+      if (eb[1] < y - 2) continue;
+      if (top === null || eb[1] < top) top = eb[1];
+    }
+    return top;
+  }
+
+  // ---- events
+  setActive(t, on) {
+    if (t < 0 || t >= this.ents.length) return;
+    this.ents[t].active = on;
+    if (!on && this.groundEnt === t) { this.grounded = false; this.groundEnt = -1; }
+  }
+
+  runActions(first, count) {
+    const sc = this.scene;
+    for (let k = 0; k < count; k++) {
+      const i = first + k;
+      if (i < 0 || i >= sc.actions.length) return;
+      const a = sc.actions[i];
+      switch (a.type) {
+        case A.MESSAGE: this.msgText = a.a >= 0 && a.a < sc.strings.length ? sc.strings[a.a] : null; this.msgTimer = a.b || 180; this.sfx(SFX.MESSAGE); break;
+        case A.ENABLE: this.setActive(a.target, true); break;
+        case A.DISABLE: this.setActive(a.target, false); break;
+        case A.TOGGLE: if (a.target >= 0 && a.target < this.ents.length) this.setActive(a.target, !this.ents[a.target].active); break;
+        case A.TELEPORT: this.px = a.a << FP; this.py = a.b << FP; this.pz = a.c << FP; this.pvx = this.pvy = this.pvz = 0; break;
+        case A.SCENE: this.pendingScene = a.a; break;
+        case A.SOUND: this.playSound(a.a); break;
+        case A.CHECKPOINT: this.spawn = [a.a, a.b, a.c]; this.sfx(SFX.CHECKPOINT); break;
+        case A.SCORE: this.score += a.a; break;
+        case A.LIFE: this.lives += a.a; if (a.a > 0) this.sfx(SFX["1UP"]); break;
+        case A.HURT: this.hurt(); break;
+        case A.CLEAR: this.clearStage(); break;
+        case A.MUSIC: this.playMusic(a.a); break;
+      }
+    }
+  }
+
+  // ---- behaviours
+  updateEntities() {
+    const sc = this.scene;
+    for (let i = 0; i < this.ents.length; i++) {
+      const d = sc.ents[i], e = this.ents[i];
+      e.ox = e.x; e.oy = e.y; e.oz = e.z;
+      if (d.behavior === B.FALLING && !e.active) {
+        if (++e.t > 180) { e.active = true; e.mode = 0; e.t = 0; e.x = e.x0; e.y = e.y0; e.z = e.z0; }
+        continue;
+      }
+      if (!e.active) continue;
+      switch (d.behavior) {
+        case B.SPINNER: e.ry = (e.ry + (d.p[0] || 32)) & 4095; break;
+        case B.COLLECT: case B.KEY: case B.COIN:
+          e.ry = (e.ry + (d.behavior === B.COIN ? 96 : 48)) & 4095; e.t += 64; e.y = e.y0 + ((isin(e.t) * 8) >> 12);
+          break;
+        case B.CHECKPOINT: if (e.mode) e.ry = (e.ry + 64) & 4095; break;
+        case B.PATROL: case B.MOVER: {
+          e.t += d.p[3] || 16;
+          const k = (ONE - icos(e.t)) >> 1;
+          const nx = e.x0 + ((d.p[0] * k) >> 12), ny = e.y0 + ((d.p[1] * k) >> 12), nz = e.z0 + ((d.p[2] * k) >> 12);
+          const mx = nx - e.x, mz = nz - e.z;
+          e.x = nx; e.y = ny; e.z = nz;
+          if (d.behavior === B.PATROL && (mx || mz)) e.ry = iatan2(mx, mz);
+          break;
+        }
+        case B.CHASER: {
+          if (this.player < 0) break;
+          const range = d.p[0] || 600;
+          let spd = d.p[1] || 3;
+          let tx = (this.px >> FP) - e.x, tz = (this.pz >> FP) - e.z;
+          const dist = iabs(tx) + iabs(tz);
+          if (dist > range || dist < 8 || this.state !== ST.PLAY) {
+            tx = e.x0 - e.x; tz = e.z0 - e.z;
+            if (iabs(tx) + iabs(tz) < 4) break;
+            spd = spd > 1 ? idiv(spd, 2) : 1;
+          }
+          const a = iatan2(tx, tz);
+          e.x += (isin(a) * spd) >> 12; e.z += (icos(a) * spd) >> 12;
+          e.ry = a;
+          break;
+        }
+        case B.FALLING:
+          if (e.mode === 1) {
+            e.t++;
+            e.x = e.x0 + ((e.t & 2) ? 2 : -2);
+            if (e.t >= (d.p[0] || 30)) { e.mode = 2; e.vy = 0; e.x = e.x0; }
+          } else if (e.mode === 2) {
+            e.vy += 1; e.y += e.vy;
+            if (e.y > sc.kill_y + 400) { e.active = false; e.t = 0; }
+          }
+          break;
+      }
+    }
+      if (this.state === ST.PLAY)
+      for (let i = 0; i < this.ents.length; i++) if (this.ents[i].active) scriptCall(this, i, CB.PROCESS, 0);
+    updateTree(this);
+    for (const e of this.ents) { e.dx = e.x - e.ox; e.dy = e.y - e.oy; e.dz = e.z - e.oz; }
+  }
+
+  updatePlayer(inp, pressed) {
+    if (this.player < 0) return;
+    const sc = this.scene, d = sc.ents[this.player];
+    const speed = d.p[0] || 6, jump = d.p[1] || 14;
+    const prevFeet = (this.py >> FP) + d.by + d.hy;
+
+    let inX = 0, inZ = 0;
+    if (inp.left) inX -= 127;
+    if (inp.right) inX += 127;
+    if (inp.up) inZ += 127;
+    if (inp.down) inZ -= 127;
+    if (inp.stickX || inp.stickY) { inX = inp.stickX; inZ = -inp.stickY; }
+    if (sc.cam_mode === 2) inZ = 0;
+    const s = isin(this.camYaw), c = icos(this.camYaw);
+    const wx = (inX * c + inZ * s) >> 12, wz = (-inX * s + inZ * c) >> 12;
+    this.pvx = Math.trunc((wx * speed << FP) / 127);
+    this.pvz = Math.trunc((wz * speed << FP) / 127);
+    if (wx || wz) this.pface = iatan2(wx, wz);
+
+    if (pressed("cross")) this.jumpBuf = JUMP_BUFFER;
+    else if (this.jumpBuf) this.jumpBuf--;
+    if (this.jumpBuf && this.airTime <= COYOTE) {
+      this.pvy = -(jump << FP);
+      this.jumpBuf = 0; this.airTime = COYOTE + 1; this.jumpCut = true;
+      this.sfx(SFX.JUMP);
+    }
+    if (this.jumpCut && !inp.cross && this.pvy < 0) { this.pvy = idiv(this.pvy, 2); this.jumpCut = false; }
+    if (this.pvy >= 0) this.jumpCut = false;
+
+    this.pvy += 1 << (FP - 1);
+    if (this.pvy > (24 << FP)) this.pvy = 24 << FP;
+
+    if (this.grounded && this.groundEnt >= 0) {
+      const g = this.ents[this.groundEnt];
+      this.px += g.dx << FP; this.pz += g.dz << FP;
+      if (g.dy) this.py += g.dy << FP;
+    }
+    this.grounded = false; this.groundEnt = -1;
+    this.moveAxis(0, this.pvx);
+    this.moveAxis(2, this.pvz);
+    this.moveAxis(1, this.pvy);
+    if (!this.grounded && this.pvy >= 0) this.groundProbe();
+    if (sc.cam_mode === 2) {
+      const fs = isin(this.camYaw), fc = icos(this.camYaw);
+      const ox = (this.px >> FP) - this.spawn[0], oz = (this.pz >> FP) - this.spawn[2];
+      const along = (ox * fs + oz * fc) >> 12;
+      this.px -= ((along * fs) >> 12) << FP; this.pz -= ((along * fc) >> 12) << FP;
+    }
+    this.airTime = this.grounded ? 0 : this.airTime + 1;
+
+    if (this.grounded && this.groundEnt >= 0) {
+      const g = sc.ents[this.groundEnt], ge = this.ents[this.groundEnt];
+      if (g.behavior === B.SPRING) {
+        this.pvy = -((g.p[0] || 22) << FP);
+        this.grounded = false; this.airTime = COYOTE + 1; this.jumpCut = false;
+        this.sfx(SFX.SPRING);
+      } else if (g.behavior === B.FALLING && ge.mode === 0) { ge.mode = 1; ge.t = 0; }
+    }
+
+    const e = this.ents[this.player];
+    e.x = this.px >> FP; e.y = this.py >> FP; e.z = this.pz >> FP; e.ry = this.pface;
+    if (e.y > sc.kill_y) { this.hurt(); return; }
+
+    const pb = this.playerBox();
+    const touchy = [B.COLLECT, B.PATROL, B.HAZARD, B.GOAL, B.CHECKPOINT, B.KEY, B.TRIGGER, B.CHASER, B.COIN];
+    for (let i = 0; i < this.ents.length; i++) {
+      const o = sc.ents[i], oe = this.ents[i];
+      if (i === this.player || !oe.active) continue;
+      const b = o.behavior;
+      if (b === B.DOOR) {
+        const eb = this.entBox(i);
+        eb[0] -= 4; eb[3] += 4; eb[2] -= 4; eb[5] += 4;
+        if (Game.overlap(pb, eb) && (this.keys & (1 << (o.p[0] & 7)))) { this.setActive(i, false); this.sfx(SFX.DOOR); }
+        continue;
+      }
+      if (!touchy.includes(b)) continue;
+      const eb = this.entBox(i);
+      const inside = Game.overlap(pb, eb);
+      if (b === B.TRIGGER) {
+        const fire = (o.p[2] & 2) ? (inside && pressed("cross")) : (inside && !oe.inside);
+        oe.inside = inside;
+        if (fire) {
+          this.runActions(o.p[0], o.p[1]);
+          if (o.p[2] & 1) oe.active = false;
+        }
+        continue;
+      }
+      if (!inside) continue;
+      switch (b) {
+        case B.COLLECT: oe.active = false; this.collected++; this.score += 100; this.sfx(SFX.GEM); break;
+        case B.COIN: oe.active = false; this.addCoins(1); this.score += o.p[0] || 10; this.sfx(SFX.COIN); break;
+        case B.KEY: oe.active = false; this.keys |= 1 << (o.p[0] & 7); this.sfx(SFX.KEY); break;
+        case B.CHECKPOINT:
+          if (!oe.mode) { oe.mode = 1; this.spawn = [oe.x, oe.y - 4, oe.z]; this.sfx(SFX.CHECKPOINT); }
+          break;
+        case B.PATROL: case B.CHASER:
+          if ((o.flags & FLAG_STOMP) && this.pvy > 0 && prevFeet <= eb[1] + 8) {
+            oe.active = false;
+            this.pvy = -(10 << FP); this.jumpCut = false;
+            this.score += 200;
+            this.sfx(SFX.STOMP);
+            break;
+          }
+          this.hurt();
+          return;
+        case B.HAZARD: this.hurt(); return;
+        case B.GOAL: if (o.p[0] || this.collected >= this.toCollect) this.clearStage(); break;
+      }
+    }
+
+    for (let i = 0; i < this.ents.length && this.state === ST.PLAY; i++) {
+      const o = sc.ents[i], oe = this.ents[i];
+      if (i === this.player || o.script < 0) continue;
+      let inside = false;
+      if (oe.active) {
+        const eb = this.entBox(i);
+        eb[0]--; eb[1]--; eb[2]--; eb[3]++; eb[4]++; eb[5]++;
+        inside = Game.overlap(pb, eb);
+      }
+      const was = oe.sinside;
+      oe.sinside = inside;
+      if (inside && !was) scriptCall(this, i, CB.ENTER, this.player);
+      if (!inside && was) scriptCall(this, i, CB.EXIT, this.player);
+      if (inside && pressed("cross") && oe.active) scriptCall(this, i, CB.INTERACT, this.player);
+    }
+
+    if (sc.time_limit && this.state === ST.PLAY) {
+      if (--this.timeLeft <= 0) this.hurt();
+    }
+  }
+
+  camOffsets() {
+    const sc = this.scene;
+    let dist = sc.cam_dist, height = sc.cam_height;
+    if (sc.cam_mode === 3) { height = dist; dist = idiv(dist, 4); }
+    return [dist, height];
+  }
+
+  updateCamera(inp) {
+    const sc = this.scene;
+    if (sc.cam_mode === 0) {
+      if (inp.l1) this.camYaw -= 40;
+      if (inp.r1) this.camYaw += 40;
+    }
+    if (this.player >= 0) this.camAt = [this.px >> FP, (this.py >> FP) - idiv(sc.cam_height, 3), this.pz >> FP];
+    if (sc.cam_mode === 1 || this.player < 0) {
+      this.camEye = sc.cam_pos.slice();
+      if (this.player < 0) this.camAt = [0, 0, 0];
+    } else {
+      const [dist, height] = this.camOffsets();
+      const want = [this.camAt[0] - ((isin(this.camYaw) * dist) >> 12), this.camAt[1] - height,
+        this.camAt[2] - ((icos(this.camYaw) * dist) >> 12)];
+      for (let k = 0; k < 3; k++) this.camEye[k] += (want[k] - this.camEye[k]) >> 2;
+    }
+  }
+
+  snapCamera() {
+    if (this.player < 0) return;
+    const [dist, height] = this.camOffsets();
+    this.camEye = [(this.px >> FP) - ((isin(this.camYaw) * dist) >> 12), (this.py >> FP) - height,
+      (this.pz >> FP) - ((icos(this.camYaw) * dist) >> 12)];
+  }
+
+  startGame() {
+    this.lives = this.project.lives || 3;
+    this.coins = this.score = 0;
+    this.load(0); this.snapCamera();
+    this.state = ST.PLAY;
+  }
+
+  goTitle() {
+    this.load(0); this.snapCamera();
+    this.playMusic(this.titleMusic);
+    this.state = ST.TITLE;
+  }
+
+  // ---- HUD (text positions in PS1 pixels, 8x8 font)
+  text(x, y, s) { this.hud.texts.push({ x, y, s: String(s).toUpperCase() }); }
+  textC(y, s) { this.text(idiv(SCREEN_W - s.length * 8, 2), y, s); }
+
+  drawHud() {
+    const sc = this.scene;
+    this.text(8, 12, sc.name);
+    this.text(8, 20, `LIVES ${this.lives}  SCORE ${this.score}`);
+    let line = "";
+    if (this.toCollect) line += `GEMS ${this.collected}/${this.toCollect}  `;
+    line += `COINS ${this.coins}`;
+    if (this.keys) {
+      line += "  KEYS ";
+      for (let k = 0; k < 8; k++) if (this.keys & (1 << k)) line += String(k + 1);
+    }
+    this.text(8, 28, line);
+    if (sc.time_limit) this.text(SCREEN_W - 80, 12, `TIME ${String(idiv(this.timeLeft + 59, 60)).padStart(3)}`);
+    if (this.msgTimer > 0 && this.msgText) {
+      this.hud.box = [172, 228];
+      this.text(16, 180, this.msgText);
+    }
+  }
+
+  // One 60Hz frame.
+  step(inp) {
+    this.frame++; this.timer++;
+    this.hud = { texts: [], box: null, fade: 0 };
+    const pressed = k => inp[k] && !this.prev[k];
+    this.padPrev = this.padNow;
+    this.padNow = 0;
+    for (const k in PAD_BITS) if (inp[k]) this.padNow |= PAD_BITS[k];
+    switch (this.state) {
+      case ST.TITLE:
+        this.camYaw += 6; this.updateEntities(); this.snapCamera();
+        this.textC(72, this.project.title || "PSXFORGE GAME");
+        this.textC(96, this.project.subtitle || "MADE WITH PSXFORGE");
+        if ((this.frame >> 5) & 1) this.textC(160, "PRESS START");
+        if (pressed("start") || pressed("cross")) { this.sfx(SFX.SELECT); this.startGame(); }
+        break;
+      case ST.PLAY:
+        this.updateEntities(); this.updatePlayer(inp, pressed);
+        updateTree(this);
+        if (this.msgTimer > 0) this.msgTimer--;
+        if (this.pendingScene >= 0) {
+          const s = this.pendingScene; this.pendingScene = -1;
+          this.load(s); this.snapCamera();
+        }
+        this.drawHud();
+        if (pressed("start") && this.state === ST.PLAY) { this.state = ST.PAUSE; this.pauseSel = 0; this.sfx(SFX.SELECT); }
+        break;
+      case ST.PAUSE:
+        this.drawHud();
+        this.hud.box = [80, 160];
+        this.textC(88, "PAUSED");
+        PAUSE_ITEMS.forEach((it, k) => this.text(104, 108 + k * 12, `${k === this.pauseSel ? ">" : " "} ${it}`));
+        if (pressed("up")) { this.pauseSel = (this.pauseSel + 2) % 3; this.sfx(SFX.SELECT); }
+        if (pressed("down")) { this.pauseSel = (this.pauseSel + 1) % 3; this.sfx(SFX.SELECT); }
+        if (pressed("start")) { this.pauseSel = 0; this.state = ST.PLAY; }
+        else if (pressed("cross")) {
+          this.sfx(SFX.SELECT);
+          if (this.pauseSel === 0) this.state = ST.PLAY;
+          else if (this.pauseSel === 1) { this.load(this.sceneIdx); this.snapCamera(); this.state = ST.PLAY; }
+          else this.goTitle();
+        }
+        break;
+      case ST.DEAD:
+        this.updateEntities();
+        this.drawHud();
+        this.textC(112, "OUCH!");
+        if (this.timer > 20) this.fade = imin(255, (this.timer - 20) * 8);
+        if (this.timer > 60) { this.respawn(); this.snapCamera(); this.state = ST.PLAY; }
+        break;
+      case ST.CLEAR:
+        this.updateEntities();
+        this.drawHud();
+        this.textC(112, "STAGE CLEAR!");
+        if (this.timer > 60) this.fade = imin(255, (this.timer - 60) * 8);
+        if (this.timer > 92) {
+          if (this.sceneIdx + 1 >= this.scenes.length) { this.state = ST.WIN; this.timer = 0; this.fade = 0; }
+          else { this.load(this.sceneIdx + 1); this.snapCamera(); this.state = ST.PLAY; }
+        }
+        break;
+      case ST.WIN:
+        this.textC(96, "YOU WIN!");
+        this.textC(112, "THANKS FOR PLAYING");
+        this.textC(132, `FINAL SCORE ${this.score}`);
+        if ((this.frame >> 5) & 1) this.textC(160, "PRESS START");
+        if (pressed("start")) this.goTitle();
+        break;
+      case ST.GAMEOVER:
+        this.textC(104, "GAME OVER");
+        if ((this.frame >> 5) & 1) this.textC(140, "PRESS START");
+        if (pressed("start")) this.goTitle();
+        break;
+    }
+    if ((this.state === ST.PLAY || this.state === ST.TITLE) && this.fade > 0) this.fade = imax(0, this.fade - 16);
+    if (this.state !== ST.PAUSE) this.updateCamera(inp);
+    this.hud.fade = this.fade;
+    this.prev = { ...inp };
+    return this.hud;
+  }
+
+  bg() {
+    if (this.state === ST.TITLE) return this.project.titleBg || [20, 10, 40];
+    return this.scene.fog_on ? this.scene.fog : this.scene.bg;
+  }
+
+  render(r, meshes, textures) {
+    r.lookAt(this.camEye, this.camAt);
+    r.begin();
+    const sc = this.scene;
+    for (let i = 0; i < this.ents.length; i++) {
+      const d = sc.ents[i], e = this.ents[i];
+      if (!e.active || d.mesh < 0 || d.mesh >= meshes.length || e.hidden) continue;
+      const m = meshes[d.mesh];
+      const dist = iabs(e.x - this.camEye[0]) + iabs(e.y - this.camEye[1]) + iabs(e.z - this.camEye[2]);
+      if (dist - ((m.radius * d.scale) >> 12) > sc.draw_dist) continue;
+      r.drawMesh(m, { ...e, scale: d.scale }, sc, m.texture >= 0 ? textures[m.texture] : null, i);
+      if (d.flags & FLAG_SHADOW) this.renderShadow(r, i);
+    }
+    r.end(this.bg(), this.hud);
+  }
+
+  renderShadow(r, i) {
+    const d = this.scene.ents[i], e = this.ents[i];
+    const cx = e.x + d.bx, cz = e.z + d.bz, feet = e.y + d.by + d.hy;
+    const top = this.surfaceBelow(cx, feet, cz, 4, i);
+    if (top === null) return;
+    const h = top - feet;
+    if (h > 1200) return;
+    const rad = idiv(imax(d.hx, d.hz) * (1200 - h), 1200) + 2;
+    r.drawShadow(cx, top - 1, cz, rad, 64, i);
+  }
+}

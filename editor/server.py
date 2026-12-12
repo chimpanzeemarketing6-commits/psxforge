@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""
+PSXForge editor server.
+
+Serves the browser-based editor and handles saving projects, exporting them
+to PSn00bSDK C code and building PS1 executables / CD images.
+
+    python3 editor/server.py [--port 8642] [--sdk /usr/local] [--target mipsel-none-elf]
+
+Then open http://localhost:8642 in a browser.
+"""
+import argparse
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import traceback
+import webbrowser
+import zipfile
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+from urllib.parse import unquote
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, ".."))
+sys.path.insert(0, os.path.join(ROOT, "exporter"))
+import export as exporter  # noqa: E402
+import psxscript  # noqa: E402
+
+STATIC = os.path.join(HERE, "static")
+PROJECTS = os.path.join(ROOT, "projects")
+BUILDS = os.path.join(ROOT, "builds")
+
+CONFIG = {"sdk": None, "target": None, "emulator": None}
+CONFIG_FILE = os.path.join(ROOT, "psxforge.config.json")
+
+# Emulators tried (in order) when none is configured. "{file}" is replaced by
+# the .cue (or .exe) path; without it the path is appended.
+EMULATORS = [
+    ("duckstation-qt", "duckstation-qt {file}"),
+    ("duckstation", "duckstation {file}"),
+    ("pcsx-redux", "pcsx-redux -iso {file} -run"),
+    ("PCSX-Redux", "PCSX-Redux -iso {file} -run"),
+    ("mednafen", "mednafen {file}"),
+]
+
+
+def emulator_command():
+    """Returns the emulator command template, or None."""
+    if CONFIG["emulator"]:
+        return CONFIG["emulator"]
+    for exe, tmpl in EMULATORS:
+        if shutil.which(exe):
+            return tmpl
+    return None
+
+
+def emulator_name():
+    cmd = emulator_command()
+    if not cmd:
+        return None
+    try:
+        first = shlex.split(cmd, posix=os.name != "nt")[0]
+    except ValueError:
+        return None
+    return os.path.basename(first.strip('"'))
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+
+NAME_RE = re.compile(r"^[A-Za-z0-9_\- ]{1,48}$")
+
+
+def detect_target():
+    if CONFIG["target"]:
+        return CONFIG["target"]
+    if os.environ.get("PSN00BSDK_TARGET"):
+        return os.environ["PSN00BSDK_TARGET"]
+    for t in ("mipsel-none-elf", "mipsel-unknown-elf", "mipsel-linux-gnu"):
+        if shutil.which(t + "-gcc"):
+            return t
+        for base in ("/usr/local", "/opt", "/usr", "C:\\"):
+            if os.path.isfile(os.path.join(base, t, "bin", t + "-gcc")):
+                return t
+    return "mipsel-none-elf"
+
+
+def safe_name(name):
+    name = unquote(name)
+    if not NAME_RE.match(name):
+        raise ValueError("invalid project name")
+    return name
+
+
+def run_build(name, project, do_build):
+    job = JOBS[name]
+
+    def log(line):
+        with JOBS_LOCK:
+            job["log"].append(line)
+
+    try:
+        out = os.path.join(BUILDS, name)
+        exe, warnings = exporter.export_project(project, out)
+        for w in warnings:
+            log("warning: " + w)
+        log(f"Exported C project to builds/{name}/")
+        if do_build:
+            files = exporter.build(out, CONFIG["sdk"], detect_target(), log=log)
+            job["files"] = [os.path.basename(f) for f in files]
+            log("")
+            log("BUILD OK: " + ", ".join(job["files"]))
+        job["ok"] = True
+    except exporter.ExportError as e:
+        log("ERROR: " + str(e))
+        job["ok"] = False
+    except Exception:
+        log("ERROR: " + traceback.format_exc())
+        job["ok"] = False
+    finally:
+        job["done"] = True
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, directory=STATIC, **kw)
+
+    def log_message(self, fmt, *args):
+        if "/api/build" in (args[0] if args else ""):
+            return
+        sys.stderr.write("[psxforge] " + (fmt % args) + "\n")
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def send_json(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_bytes(self, data, ctype, filename=None):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_json(self):
+        n = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    # ------------------------------------------------------------- GET --
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        try:
+            if p == "/api/script/reference":
+                return self.send_json(psxscript.api_reference())
+            if p == "/api/status":
+                libs = exporter.find_sdk(CONFIG["sdk"])
+                return self.send_json({"sdk": libs, "target": detect_target(),
+                                       "compiler": bool(shutil.which(detect_target() + "-gcc")),
+                                       "emulator": emulator_name()})
+            if p == "/api/projects":
+                os.makedirs(PROJECTS, exist_ok=True)
+                names = sorted(d for d in os.listdir(PROJECTS)
+                               if os.path.isfile(os.path.join(PROJECTS, d, "project.json")))
+                return self.send_json(names)
+            m = re.match(r"^/api/project/([^/]+)$", p)
+            if m:
+                fn = os.path.join(PROJECTS, safe_name(m.group(1)), "project.json")
+                if not os.path.isfile(fn):
+                    return self.send_json({"error": "not found"}, 404)
+                with open(fn) as f:
+                    return self.send_json(json.load(f))
+            m = re.match(r"^/api/build/([^/]+)/log$", p)
+            if m:
+                name = safe_name(m.group(1))
+                with JOBS_LOCK:
+                    job = JOBS.get(name)
+                    if not job:
+                        return self.send_json({"done": True, "ok": None, "log": [], "files": []})
+                    return self.send_json(dict(job, log=list(job["log"])))
+            m = re.match(r"^/api/download/([^/]+)/([^/]+)$", p)
+            if m:
+                name, fn = safe_name(m.group(1)), unquote(m.group(2))
+                if fn == "source.zip":
+                    src = os.path.join(BUILDS, name)
+                    buf = io.BytesIO()
+                    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                        for f in os.listdir(src):
+                            fp = os.path.join(src, f)
+                            if os.path.isfile(fp):
+                                z.write(fp, f"{name}/{f}")
+                    return self.send_bytes(buf.getvalue(), "application/zip", f"{name}-source.zip")
+                if "/" in fn or "\\" in fn or fn.startswith("."):
+                    return self.send_json({"error": "bad file"}, 400)
+                fp = os.path.join(BUILDS, name, "build", fn)
+                if not os.path.isfile(fp):
+                    return self.send_json({"error": "not found"}, 404)
+                with open(fp, "rb") as f:
+                    return self.send_bytes(f.read(), "application/octet-stream", fn)
+        except ValueError as e:
+            return self.send_json({"error": str(e)}, 400)
+        return super().do_GET()
+
+    # ------------------------------------------------------------ POST --
+    def do_POST(self):
+        p = self.path.split("?")[0]
+        try:
+            m = re.match(r"^/api/project/([^/]+)$", p)
+            if m:
+                name = safe_name(m.group(1))
+                data = self.read_json()
+                d = os.path.join(PROJECTS, name)
+                os.makedirs(d, exist_ok=True)
+                tmp = os.path.join(d, "project.json.tmp")
+                with open(tmp, "w") as f:
+                    json.dump(data, f, separators=(",", ":"))
+                os.replace(tmp, os.path.join(d, "project.json"))
+                return self.send_json({"ok": True})
+            if p == "/api/script/compile":
+                data = self.read_json()
+                sounds = [str(s) for s in data.get("sounds", [])][:256]
+                out = []
+                for sc in data.get("scripts", [])[:256]:
+                    src = str(sc.get("source", ""))[:200000]
+                    r = psxscript.compile_script(src, sounds)
+                    r["name"] = str(sc.get("name", ""))
+                    out.append(r)
+                return self.send_json({"scripts": out})
+            m = re.match(r"^/api/run/([^/]+)$", p)
+            if m:
+                return self.run_emulator(safe_name(m.group(1)))
+            m = re.match(r"^/api/(build|export)/([^/]+)$", p)
+            if m:
+                name = safe_name(m.group(2))
+                project = self.read_json()
+                with JOBS_LOCK:
+                    if name in JOBS and not JOBS[name]["done"]:
+                        return self.send_json({"error": "a build is already running"}, 409)
+                    JOBS[name] = {"done": False, "ok": None, "log": [], "files": []}
+                threading.Thread(target=run_build, args=(name, project, m.group(1) == "build"),
+                                 daemon=True).start()
+                return self.send_json({"started": True})
+        except ValueError as e:
+            return self.send_json({"error": str(e)}, 400)
+        self.send_json({"error": "not found"}, 404)
+
+
+def _run_emulator(self, name):
+    """Launch the configured emulator on the last build of a project.
+    The command comes only from the CLI / config file, never from a request."""
+    cmd = emulator_command()
+    if not cmd:
+        return self.send_json({"error": "no emulator configured (use --emulator)"}, 400)
+    bdir = os.path.join(BUILDS, name, "build")
+    files = os.listdir(bdir) if os.path.isdir(bdir) else []
+    pick = next((f for ext in (".cue", ".exe") for f in sorted(files) if f.endswith(ext)), None)
+    if not pick:
+        return self.send_json({"error": "build the project first"}, 400)
+    path = os.path.join(bdir, pick)
+    args = shlex.split(cmd, posix=os.name != "nt")
+    args = [a.replace("{file}", path) for a in args] if "{file}" in cmd else args + [path]
+    try:
+        kw = {"start_new_session": True} if os.name != "nt" else {"creationflags": 0x00000008}  # DETACHED_PROCESS
+        subprocess.Popen(args, cwd=bdir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+    except OSError as e:
+        return self.send_json({"error": str(e)}, 500)
+    return self.send_json({"ok": True, "file": pick})
+
+
+Handler.run_emulator = _run_emulator
+
+
+def load_config():
+    if os.path.isfile(CONFIG_FILE):
+        with open(CONFIG_FILE) as f:
+            data = json.load(f)
+        for k in CONFIG:
+            if data.get(k):
+                CONFIG[k] = data[k]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8642)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--sdk", help="PSn00bSDK install prefix (default: auto-detect / $PSN00BSDK_LIBS)")
+    ap.add_argument("--target", help="toolchain prefix (default: auto-detect)")
+    ap.add_argument("--emulator", help='emulator command, e.g. "duckstation-qt {file}" (default: auto-detect)')
+    ap.add_argument("--save-config", action="store_true", help="remember --sdk/--target/--emulator in psxforge.config.json")
+    ap.add_argument("--no-browser", action="store_true")
+    a = ap.parse_args()
+    load_config()
+    for k in ("sdk", "target", "emulator"):
+        if getattr(a, k):
+            CONFIG[k] = getattr(a, k)
+    if a.save_config:
+        with open(CONFIG_FILE, "w") as f:
+            json.dump(CONFIG, f, indent=2)
+        print(f"Saved settings to {CONFIG_FILE}")
+    a.sdk = CONFIG["sdk"]
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    url = f"http://{a.host}:{a.port}/"
+    libs = exporter.find_sdk(a.sdk)
+    print(f"PSXForge editor running at {url}")
+    print(f"  PSn00bSDK: {libs or 'NOT FOUND (export still works; building needs the SDK)'}")
+    print(f"  toolchain: {detect_target()}")
+    print(f"  emulator:  {emulator_command() or 'none found (pass --emulator to enable Build & Run)'}")
+    if not a.no_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
