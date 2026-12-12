@@ -32,7 +32,7 @@ ROOT = os.environ.get("PSXFORGE_ROOT") or os.path.join(HERE, "..")
 RUNTIME = os.path.join(ROOT, "runtime")
 
 BEHAVIORS = ["static", "player", "spinner", "collect", "patrol", "goal", "mover", "hazard",
-             "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin"]
+             "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin", "part"]
 ACTIONS = ["message", "enable", "disable", "toggle", "teleport", "scene", "sound",
            "checkpoint", "score", "life", "hurt", "clear", "music", "animate"]
 ANIM_MODES = ["loop", "once", "pingpong"]
@@ -448,7 +448,7 @@ def mesh_bounds(m, rot, scale):
 
 # ---------------------------------------------------------------- entities --
 
-def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0, 0)):
+def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0, 0), anims=()):
     beh = e.get("behavior", "static")
     if beh not in BEHAVIORS:
         raise ExportError(f"entity '{e.get('name')}' has unknown behaviour '{beh}'")
@@ -519,6 +519,9 @@ def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0,
         p = [prm.get("delay", 30), 0, 0, 0]
     elif beh == "coin":
         p = [prm.get("score", 10), 0, 0, 0]
+    elif beh == "part":
+        names_a = [a.get("name") for a in anims]
+        p = [names_a.index(prm[k]) + 1 if prm.get(k) in names_a else 0 for k in ("idle", "move", "air")] + [0]
 
     what = f"entity '{e.get('name')}'"
     pos = [jround(x) for x in pos]
@@ -718,7 +721,7 @@ def export_scene(s, idx, meshes, warnings, sounds=(), scenes=(), scripts=(), ani
                 anim = names_a.index(e["anim"]) + 1
             else:
                 warnings.append(f"'{e.get('name')}' uses a missing animation '{e['anim']}'")
-        line, beh = export_entity(e, meshes, warnings, rng, (parent[ei], sidx, voff, depth[ei], anim))
+        line, beh = export_entity(e, meshes, warnings, rng, (parent[ei], sidx, voff, depth[ei], anim), anims)
         ents.append(line)
         behs.append(beh)
     if not ents:

@@ -84,6 +84,13 @@ export function validateProject(p) {
         add("warn", `Door "${e.name}" needs key ${(e.params?.color ?? 0) + 1}, but no such key is in this scene.`, where(i));
       if (e.script && !scriptNames.has(e.script)) add("error", `"${e.name}" uses script "${e.script}", which doesn't exist.`, where(i));
       if (e.anim && !(p.anims || []).some(c => c.name === e.anim)) add("warn", `"${e.name}" uses animation "${e.anim}", which doesn't exist.`, where(i));
+      if (e.behavior === "part") {
+        for (const k of ["idle", "move", "air"]) {
+          const n = e.params?.[k];
+          if (n && !(p.anims || []).some(c => c.name === n)) add("warn", `Body part "${e.name}" uses animation "${n}", which doesn't exist.`, where(i));
+        }
+        if (!e.parent) add("info", `Body part "${e.name}" has no parent, so it acts on its own movement.`, where(i));
+      }
       if (e.anim && e.behavior === "player") add("info", `"${e.name}": the player ignores animation clips.`, where(i));
       if (e.parent && e.behavior !== "player") {
         if (!names.has(e.parent)) add("warn", `"${e.name}" has parent "${e.parent}", which isn't in this scene.`, where(i));

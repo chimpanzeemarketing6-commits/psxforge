@@ -124,11 +124,12 @@ export class Game {
       hidden: !!(d.flags & FLAG_HIDDEN), sinside: false, noscript: false,
       x0: d.x, y0: d.y, z0: d.z, ox: d.x, oy: d.y, oz: d.z, pry: d.parent >= 0 ? sc.ents[d.parent].ry : 0,
       ax: 0, ay: 0, az: 0, arx: 0, ary: 0, arz: 0, scale: d.scale, at: 0,
-      aon: !!(d.anim && !(d.flags & FLAG_ANIM_STOP)) };
+      acur: d.behavior === B.PART ? d.p[0] : d.anim,
+      aon: !!((d.behavior === B.PART ? d.p[0] : d.anim) && !(d.flags & FLAG_ANIM_STOP)) };
   }
 
   // ---- animation clips (engine.c anim_*)
-  entAnim(i) { const a = this.scene.ents[i].anim; return a && a <= this.anims.length ? this.anims[a - 1] : null; }
+  entAnim(i) { const a = this.ents[i].acur; return a && a <= this.anims.length ? this.anims[a - 1] : null; }
 
   animApply(i) {
     const a = this.entAnim(i), d = this.scene.ents[i], e = this.ents[i], L = a.length || 1;
@@ -301,8 +302,7 @@ export class Game {
         continue;
       }
       if (!e.active) continue;
-      const animated = d.anim && i !== this.player && this.entAnim(i);
-      if (animated) {
+      if (e.ax | e.ay | e.az | e.arx | e.ary | e.arz) {
         e.x -= e.ax; e.y -= e.ay; e.z -= e.az;
         e.rx = (e.rx - e.arx) & 4095; e.ry = (e.ry - e.ary) & 4095; e.rz = (e.rz - e.arz) & 4095;
       }
@@ -337,6 +337,16 @@ export class Game {
           e.ry = a;
           break;
         }
+        case B.PART: {
+          let r = i, g = 0;
+          while (sc.ents[r].parent >= 0 && g++ < 16) r = sc.ents[r].parent;
+          let st;
+          if (r === this.player) st = this.airTime > 3 ? 2 : (this.pvx || this.pvz) ? 1 : 0;
+          else st = (this.ents[r].dx || this.ents[r].dz) ? 1 : 0;
+          const c = d.p[st] || d.p[0];
+          if (c !== e.acur) { e.acur = c; e.at = 0; e.aon = true; }
+          break;
+        }
         case B.FALLING:
           if (e.mode === 1) {
             e.t++;
@@ -348,7 +358,8 @@ export class Game {
           }
           break;
       }
-      if (animated) this.animApply(i);
+      if (e.acur && i !== this.player && this.entAnim(i)) this.animApply(i);
+      else { e.ax = e.ay = e.az = 0; e.arx = e.ary = e.arz = 0; e.scale = d.scale; }
     }
       if (this.state === ST.PLAY)
       for (let i = 0; i < this.ents.length; i++) if (this.ents[i].active) scriptCall(this, i, CB.PROCESS, 0);
@@ -701,7 +712,7 @@ export class Game {
       const m = meshes[d.mesh];
       const dist = iabs(e.x - this.camEye[0]) + iabs(e.y - this.camEye[1]) + iabs(e.z - this.camEye[2]);
       if (dist - ((m.radius * e.scale) >> 12) > sc.draw_dist) continue;
-      r.drawMesh(m, { ...e }, sc, m.texture >= 0 ? textures[m.texture] : null, i);
+      r.drawMesh(m, { ...e, yawLast: d.behavior === B.PART }, sc, m.texture >= 0 ? textures[m.texture] : null, i);
       if (d.flags & FLAG_SHADOW) this.renderShadow(r, i);
     }
     r.end(this.bg(), this.hud);

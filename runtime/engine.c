@@ -90,6 +90,7 @@ typedef struct {
 	int16_t scale;          /* drawn scale (animated)                    */
 	int32_t at;             /* animation frame                           */
 	uint8_t aon;            /* animation playing                         */
+	uint8_t acur;           /* animation clip + 1 now playing (0 = none)  */
 } EntState;
 
 static EntState ents[MAX_ENTS];
@@ -483,7 +484,7 @@ static inline void apply_fog(uint8_t *c, int z, int textured) {
 	}
 }
 
-static void draw_mesh(const PFMesh *m, EntState *e, int16_t scale) {
+static void draw_mesh(const PFMesh *m, EntState *e, int16_t scale, int yaw_last) {
 	MATRIX  omtx, lmtx, light_mtx;
 	SVECTOR rot = { e->rx, e->ry, e->rz };
 	VECTOR  pos = { e->x, e->y, e->z };
@@ -494,7 +495,15 @@ static void draw_mesh(const PFMesh *m, EntState *e, int16_t scale) {
 	light_mtx.m[0][1] = scene->light[1];
 	light_mtx.m[0][2] = scene->light[2];
 
-	RotMatrix(&rot, &omtx);
+	if (yaw_last) {
+		/* body parts: pitch/roll in the part's own frame, then its facing */
+		MATRIX pr, yw;
+		SVECTOR r1 = { e->rx, 0, e->rz }, r2 = { 0, e->ry, 0 };
+		RotMatrix(&r1, &pr);
+		RotMatrix(&r2, &yw);
+		MulMatrix0(&yw, &pr, &omtx);
+	} else
+		RotMatrix(&rot, &omtx);
 	TransMatrix(&omtx, &pos);
 	MulMatrix0(&light_mtx, &omtx, &lmtx);
 	gte_SetLightMatrix(&lmtx);
@@ -725,7 +734,7 @@ static void draw_scene(void) {
 		int r = (m->radius * e->scale) >> 12;
 		if (dist - r > scene->draw_dist) continue;
 
-		draw_mesh(m, e, e->scale);
+		draw_mesh(m, e, e->scale, d->behavior == BEH_PART);
 		if (d->flags & FLAG_SHADOW) draw_shadow(i);
 	}
 }
@@ -748,13 +757,14 @@ static void ent_reset(int i) {
 	e->ax = e->ay = e->az = 0; e->arx = e->ary = e->arz = 0;
 	e->scale = d->scale;
 	e->at = 0;
-	e->aon = d->anim && !(d->flags & FLAG_ANIM_STOP);
+	e->acur = d->behavior == BEH_PART ? (uint8_t)d->p[0] : d->anim;
+	e->aon = e->acur && !(d->flags & FLAG_ANIM_STOP);
 }
 
 /* ---- Animation clips --------------------------------------------------- */
 
 static const PFAnim *ent_anim(int i) {
-	int a = scene->ents[i].anim;
+	int a = ents[i].acur;
 	return a && a <= pf_game.nanims ? &pf_game.anims[a - 1] : 0;
 }
 
@@ -1343,8 +1353,7 @@ static void update_entities(void) {
 			continue;
 		}
 		if (!e->active) continue;
-		const int animated = d->anim != 0 && i != player && ent_anim(i);
-		if (animated) anim_unapply(e);
+		if (e->ax | e->ay | e->az | e->arx | e->ary | e->arz) anim_unapply(e);
 		switch (d->behavior) {
 		case BEH_SPINNER:
 			e->ry += d->p[0] ? d->p[0] : 32;
@@ -1400,10 +1409,22 @@ static void update_entities(void) {
 				if (e->y > scene->kill_y + 400) { e->active = 0; e->t = 0; }
 			}
 			break;
+		case BEH_PART: {
+			/* idle / move / air clip, from the root of its branch */
+			int r = i, g = 0;
+			while (scene->ents[r].parent >= 0 && g++ < 16) r = scene->ents[r].parent;
+			int st;
+			if (r == player) st = air_time > 3 ? 2 : (pvx || pvz) ? 1 : 0;
+			else st = (ents[r].dx || ents[r].dz) ? 1 : 0;
+			int c = d->p[st] ? d->p[st] : d->p[0];
+			if (c != e->acur) { e->acur = c; e->at = 0; e->aon = 1; }
+			break;
+		}
 		default:
 			break;
 		}
-		if (animated) anim_apply(i);
+		if (e->acur && i != player && ent_anim(i)) anim_apply(i);
+		else { e->ax = e->ay = e->az = 0; e->arx = e->ary = e->arz = 0; e->scale = d->scale; }
 	}
 	if (state == ST_PLAY)
 		for (int i = 0; i < scene->nents; i++)

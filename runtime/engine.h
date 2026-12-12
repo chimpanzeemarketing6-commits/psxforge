@@ -125,6 +125,8 @@ enum {
 	BEH_CHASER,       /* enemy: chases within p0 units at speed p1            */
 	BEH_FALLING,      /* platform that drops p0 frames after being stood on   */
 	BEH_COIN,         /* +1 coin, +p0 score; 100 coins = extra life           */
+	BEH_PART,         /* body part: plays clip p0 / p1 / p2 (+1) while its root
+	                     object stands / moves / is in the air; turns yaw-last */
 	BEH_COUNT
 };
 

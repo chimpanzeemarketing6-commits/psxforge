@@ -2,7 +2,7 @@
 import { PS1Renderer, W, H, GEOM_SCREEN, NEAR_Z } from "./render.js";
 import { compileAnims, animSample, animKeys, ANIM_MODES, compileMesh, compileScene, sceneTree, MAX_DEPTH, compileTexture, toEngine, fromEngine, BEHAVIORS, B, A, FLAG_HIDDEN, ACTIONS, CAM_MODES, SFX_EVENTS, soundIndex } from "./compile.js";
 import { AudioPlayer, loadDefaultSounds, defaultSounds, resolveSounds, sfxIndices, soundBytes, importAudioFile, SPU_RAM, WAVES } from "./audio.js";
-import { PRIMITIVES, parseOBJ, demoProject, newEntity, newScene, defaultParams, proceduralTexture, makePlane, makeHero, makeFlag } from "./geometry.js";
+import { PRIMITIVES, addCharacter, parseOBJ, demoProject, newEntity, newScene, defaultParams, proceduralTexture, makePlane, makeHero, makeFlag } from "./geometry.js";
 import { Game, scriptLoadPct } from "./game.js";
 import { prepareScript } from "./vm.js";
 import { loadReference, reference, compileScripts, CodeEditor, SCRIPT_TEMPLATE } from "./scripting.js";
@@ -43,6 +43,7 @@ const BEH_INFO = {
   chaser: ["Enemy that chases the player when within range. Tick 'Stompable' to let the player jump on it.", "#ff4a9a"],
   falling: ["Platform that shakes and falls shortly after the player stands on it, then comes back.", "#c09a6a"],
   coin: ["Coin: score, and every 100 coins gives an extra life.", "#ffe060"],
+  part: ["Body part of a character: plays a clip by what its root object is doing (standing, moving, in the air).", "#7ad0b0"],
 };
 const KEY_COLORS = ["1 (gold)", "2 (red)", "3 (blue)", "4 (green)", "5 (purple)", "6 (white)", "7 (black)", "8 (pink)"];
 const ACTION_HELP = {
@@ -249,7 +250,7 @@ function renderEditor() {
     if (d.mesh < 0 || d.mesh >= S.meshC.length || sc.entities[i].editorHidden) return;
     const m = S.meshC[d.mesh];
     const tint = isSel(i) ? (i === S.sel.idx ? [255, 230, 120] : [255, 190, 90]) : null;
-    const dd = { ...d }, ap = S.animPrev, src = sc.entities[i];
+    const dd = { ...d, yawLast: d.behavior === B.PART }, ap = S.animPrev, src = sc.entities[i];
     if (ap && ap.ent === i && src.anim) {
       const clip = compileAnims({ anims: (S.project.anims || []).filter(a => a.name === src.anim).slice(0, 1) })[0];
       if (clip) {
@@ -510,7 +511,7 @@ function drawGizmo() {
   octx.restore();
 }
 // for automated UI tests
-window.__psxforgeDebug = { S, gizmoFrame, ipt, AX_DIR, RING0, vadd, rotE };
+window.__psxforgeDebug = { S, select, gizmoFrame, ipt, AX_DIR, RING0, vadd, rotE };
 function setGizmo(mode) {
   S.gizmo = mode; localStorage.setItem("psxforge.gizmo", mode);
   $$("#gizmoBar button").forEach(b => b.classList.toggle("on", b.dataset.g === mode));
@@ -789,13 +790,28 @@ const ADD = {
   "Coin": ["coin", "Coin"], "Checkpoint": ["checkpoint", "Checkpoint"], "Spring": ["spring", "Spring"],
   "Key": ["key", "Key"], "Door": ["door", "Door"], "Chaser": ["chaser", "Enemy"],
   "Falling block": ["falling", "Platform"], "Switch": ["trigger", "Switch"], "Trigger zone": ["trigger", null],
+  "Character (player)": ["player", null], "Character (enemy)": ["chaser", null],
 };
+function addRig(beh) {
+  mutate(() => {
+    const t = S.cam.target, pos = fromEngine([snapV(t[0]), 0, snapV(t[2])]);
+    const used = new Set(allEntities().map(x => x.name));
+    let name = beh === "player" ? "Hero" : "Grunt";
+    for (let n = 2; used.has(name) || used.has(`${name} body`); n++) name = `${beh === "player" ? "Hero" : "Grunt"} ${n}`;
+    const ents = addCharacter(S.project, name, pos, beh, beh === "player" ? [60, 110, 230] : [200, 60, 70]);
+    if (beh === "chaser") ents[0].stompable = true;
+    scene().entities.push(...ents);
+    S.sel = { kind: "entity", idx: scene().entities.length - ents.length }; S.multi.clear();
+  }, { assets: true });
+  toast("Character added: the root object moves, the body parts animate with it");
+}
 function addEntity(label) {
   const [beh, meshName] = ADD[label];
   if (beh === "player") {
     const i = scene().entities.findIndex(e => e.behavior === "player");
     if (i >= 0) { select("entity", i); focusSelected(); return toast("This scene already has a player"); }
   }
+  if (label.startsWith("Character")) return addRig(beh);
   mutate(() => {
     const mi = meshName ? meshIndexByName(meshName, PRIMITIVES[meshName]) : -1;
     const t = S.cam.target;
@@ -850,11 +866,14 @@ function deleteSelected() {
 }
 function allEntities() { return [...S.project.scenes.flatMap(s => s.entities), ...(S.project.prefabs || []).flatMap(p => p.entities)]; }
 function deleteAnim(i) {
-  const name = S.project.anims[i].name, users = allEntities().filter(e => e.anim === name);
+  const name = S.project.anims[i].name, users = allEntities().filter(e => e.anim === name || (e.behavior === "part" && ["idle", "move", "air"].some(k => e.params?.[k] === name)));
   if (users.length && !confirm(`${users.length} object(s) use "${name}". Delete it?`)) return;
   mutate(() => {
     S.project.anims.splice(i, 1);
-    for (const e of users) { delete e.anim; delete e.animStopped; }
+    for (const e of users) {
+      if (e.anim === name) { delete e.anim; delete e.animStopped; }
+      for (const k of ["idle", "move", "air"]) if (e.params?.[k] === name) e.params[k] = "";
+    }
     S.sel = { kind: "scene", idx: -1 };
   });
 }
@@ -901,12 +920,15 @@ function animSection(e, idx) {
 // Animation clip inspector: settings and a keyframe table.
 function animInspector(ins, idx) {
   const p = S.project, a = p.anims[idx], keys = a.keys || (a.keys = []);
-  const users = allEntities().filter(e => e.anim === a.name).length;
+  const users = allEntities().filter(e => e.anim === a.name || (e.behavior === "part" && ["idle", "move", "air"].some(k => e.params?.[k] === a.name))).length;
   const rename = v => {
     v = v.trim();
     if (!v || v === a.name) return;
     if (p.anims.some((x, j) => j !== idx && x.name === v)) return toast("Another animation has that name");
-    for (const e of allEntities()) if (e.anim === a.name) e.anim = v;
+    for (const e of allEntities()) {
+      if (e.anim === a.name) e.anim = v;
+      if (e.behavior === "part") for (const k of ["idle", "move", "air"]) if (e.params?.[k] === a.name) e.params[k] = v;
+    }
     a.name = v;
   };
   const sorted = keys.slice().sort((x, y) => (x.t || 0) - (y.t || 0));
@@ -1081,7 +1103,7 @@ function renderInspector() {
     if (e.behavior !== "player") {
       ins.append(field("Spawn pool", numIn(e.pool || 0, v => { v = Math.max(0, Math.min(64, Math.trunc(v) || 0)); if (v) e.pool = v; else delete e.pool; })));
       if (e.pool) ins.append(el("div", { class: "help" }, `A template: the game gets ${e.pool} hidden cop${e.pool > 1 ? "ies" : "y"} of this object. A script brings one in with spawn("${e.name}", x, y, z), and destroy() puts it back.`));
-      ins.append(...animSection(e, idx));
+      if (e.behavior !== "part") ins.append(...animSection(e, idx));
     }
     const pr = e.params || (e.params = {});
     const sounds = resolveSounds(p).sounds;
@@ -1091,6 +1113,14 @@ function renderInspector() {
     if (e.behavior === "chaser") ins.append(field("Sight range", numIn(pr.range ?? 600, v => pr.range = v, 32)), field("Speed", numIn(pr.speed ?? 3, v => pr.speed = Math.max(1, v))));
     if (e.behavior === "falling") ins.append(field("Delay (frames)", numIn(pr.delay ?? 30, v => pr.delay = Math.max(1, v))));
     if (e.behavior === "coin") ins.append(field("Score", numIn(pr.score ?? 10, v => pr.score = v)));
+    if (e.behavior === "part") {
+      const clips = [["", "(none)"], ...(p.anims || []).map(a => [a.name, a.name])];
+      ins.append(
+        field("Standing clip", selectIn(clips, pr.idle || "", v => pr.idle = v)),
+        field("Moving clip", selectIn(clips, pr.move || "", v => pr.move = v)),
+        field("In-air clip", selectIn(clips, pr.air || "", v => pr.air = v)),
+        el("div", { class: "help" }, "Parent this to the character's root object (usually the player or an enemy with no mesh). An empty clip falls back to the standing clip. Turns in a clip happen before the root's facing, so 'Turn X' swings a limb forward and back whichever way the character faces. Put the limb's pivot at its top: the shoulder or hip."));
+    }
     if (e.behavior === "trigger") {
       ins.append(
         field("Only once", checkIn(pr.once ?? true, v => pr.once = v)),

@@ -3,7 +3,7 @@
 
 export const ONE = 4096;
 export const BEHAVIORS = ["static", "player", "spinner", "collect", "patrol", "goal", "mover", "hazard",
-  "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin"];
+  "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin", "part"];
 export const B = Object.fromEntries(BEHAVIORS.map((b, i) => [b.toUpperCase(), i]));
 export const ACTIONS = ["message", "enable", "disable", "toggle", "teleport", "scene", "sound",
   "checkpoint", "score", "life", "hurt", "clear", "music", "animate"];
@@ -142,7 +142,7 @@ export function meshBounds(m, rot, scale) {
   return [lo, hi];
 }
 
-export function compileEntity(e, meshes, actionRange = [0, 0]) {
+export function compileEntity(e, meshes, actionRange = [0, 0], anims = []) {
   const beh = Math.max(0, BEHAVIORS.indexOf(e.behavior || "static"));
   let mesh = e.mesh ?? -1;
   if (mesh >= meshes.length) mesh = -1;
@@ -167,6 +167,7 @@ export function compileEntity(e, meshes, actionRange = [0, 0]) {
   else if (be === "chaser") p = [prm.range ?? 600, prm.speed ?? 3, 0, 0];
   else if (be === "falling") p = [prm.delay ?? 30, 0, 0, 0];
   else if (be === "coin") p = [prm.score ?? 10, 0, 0, 0];
+  else if (be === "part") p = [...["idle", "move", "air"].map(k => prm[k] ? anims.findIndex(a => a.name === prm[k]) + 1 : 0), 0];
   const pos = toEngine(e.pos || [0, 0, 0]).map(Math.round);
   return {
     mesh, behavior: beh,
@@ -281,7 +282,7 @@ export function compileScene(s, meshes, sounds = [], nscenes = 1, scripts = [], 
       rng = [actions.length, acts.length];
       actions.push(...acts);
     }
-    const ce = compileEntity(e, meshes, rng);
+    const ce = compileEntity(e, meshes, rng, anims);
     ce.parent = tree.parent[ei];
     ce.depth = Math.max(0, tree.depth[ei]);
     ce.script = -1; ce.vars = 0;

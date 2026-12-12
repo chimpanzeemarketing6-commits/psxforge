@@ -37,7 +37,7 @@ python3 editor/server.py                     # or the same editor in a web brows
 
 | Area | What it does |
 |---|---|
-| **Scene tab** | Pick and add scenes. One-click "add" buttons: Player, Ground, Block, Platform, Moving platform, Gem, Enemy, Spikes, Goal, Decoration, Ramp, Pillar, Coin, Checkpoint, Spring, Key, Door, Chaser, Falling block, Switch, Trigger zone. Entity list. |
+| **Scene tab** | Pick and add scenes. One-click "add" buttons: Player, Ground, Block, Platform, Moving platform, Gem, Enemy, Spikes, Goal, Decoration, Ramp, Pillar, Coin, Checkpoint, Spring, Key, Door, Chaser, Falling block, Switch, Trigger zone, Character (player), Character (enemy). Entity list. |
 | **Assets tab** | Mesh library: built-in low-poly primitives and **Import model**: `.obj` (with `.mtl` colours) or `.gltf`/`.glb` (node transforms, material and vertex colours, base-colour texture). A preview dialog sets the size and reduces big models to a triangle budget with quadric edge collapse, and the texture is converted to a 16-colour PS1 texture. Pick the `.mtl`, `.bin` and image files together with the model. Textures: **import any image**, which is quantised to a 16-colour 4bpp PS1 texture. Procedural textures. |
 | **Audio tab** | Sound effects and music. Make sounds with the built-in synthesizer (effects with pitch sweeps and arpeggios, or melodies written as notes like `C4 E4 G4:2 -`), or **import WAV/OGG/MP3**. ▶ previews a sound. A meter shows how much of the PS1's 512 KB sound RAM is used. |
 | **Viewport** | 320×240 software renderer that mimics the PS1: affine texture warping, vertex snapping, 15-bit colour with dithering, ordering-table depth sorting (no z-buffer). |
@@ -85,6 +85,7 @@ Each scene is a list of entities. Each entity has a mesh, a transform and a **be
 | `hazard` | Hurts on touch. |
 | `spinner` | Spinning decoration. |
 | `coin` | +1 coin and some score. Every 100 coins gives an extra life. |
+| `part` | Body part of a rigged character: plays its Standing / Moving / In-air clip by what its root object is doing. |
 | `checkpoint` | Touch it and you respawn there instead of at the start. |
 | `spring` | Solid; launches the player into the air. Launch power is a parameter. |
 | `key` / `door` | Keys are numbered 1–8. A door is solid until the player touches it holding the key with the same number. |
@@ -185,6 +186,13 @@ Objects can be **children** of other objects, like nodes in Godot or the Unity h
 Pick a clip in an object's **Animation** field. The **Timeline** slider and **▶ Preview** show it in the viewport without changing the object. One clip can drive any number of objects: bobbing pickups, swinging doors, lifts, spinning hazards. The clip's movement is added on top of the object's behaviour and scripts, so an animated moving platform still follows its path. Children follow animated parents, and the player rides animated platforms. Tick **Starts stopped** to wait for a trigger's **Animate** action, or for `play_anim(obj)` in a script. `stop_anim(obj)` pauses a clip and `anim_playing(obj)` checks whether it is running. Collision boxes don't scale with the animation.
 
 On the PS1 a clip costs 12 bytes plus 16 bytes a key, and playing it costs a few dozen instructions per object per frame.
+
+### Animated characters
+
+**Add → Character (player)** or **Character (enemy)** builds a blocky rigged character: an invisible root object (the player, or a chaser) and six **body parts** (body, head, two arms, two legs) parented to it. It also adds six ready-made clips: walk swings, walk bob, idle breathing, and jump poses for arms and legs. Swap the part meshes for your own (imported models work), and edit or replace the clips.
+
+A **Body part** object picks one of three clips by what its root is doing: **Standing**, **Moving** or **In the air** (the air clip is used for the player only; an empty clip falls back to the standing clip). When the state changes, the clip restarts. Turns in a part's clip are applied before the root's facing, so *Turn X* swings a limb forward and back whichever way the character faces. Build limbs with their pivot at the top (shoulder or hip). Parts don't collide; the root's collision box does (tick **Custom box** on the root to resize it).
+
 
 ## Building real PS1 games
 

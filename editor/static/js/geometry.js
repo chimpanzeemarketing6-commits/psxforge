@@ -300,6 +300,7 @@ export function defaultParams(behavior) {
     case "chaser": return { range: 600, speed: 3 };
     case "falling": return { delay: 30 };
     case "coin": return { score: 10 };
+    case "part": return { idle: "", move: "", air: "" };
     default: return {};
   }
 }
@@ -307,6 +308,53 @@ export function defaultParams(behavior) {
 export function newEntity(name, mesh, behavior, pos, extra = {}) {
   return { name, mesh, behavior, pos, rot: [0, 0, 0], scale: 1, solid: behavior === "static", hidden: false,
     params: defaultParams(behavior), ...extra };
+}
+
+// A box whose top face sits at y = 0 (arms and legs pivot at the shoulder / hip).
+function makeLimb(name, sx, sy, sz, color) {
+  const m = makeBox(name, sx, sy, sz, color, { base: true });
+  m.verts = m.verts.map(([x, y, z]) => [x, y - sy, z]);
+  return m;
+}
+
+// Walk / idle / jump clips shared by every rigged character (made once per project).
+export const RIG_ANIMS = {
+  "Walk swing A": { mode: "loop", smooth: true, keys: [{ t: 0, rot: [32, 0, 0] }, { t: 14, rot: [-32, 0, 0] }, { t: 28, rot: [32, 0, 0] }] },
+  "Walk swing B": { mode: "loop", smooth: true, keys: [{ t: 0, rot: [-32, 0, 0] }, { t: 14, rot: [32, 0, 0] }, { t: 28, rot: [-32, 0, 0] }] },
+  "Walk bob": { mode: "loop", smooth: true, keys: [{ t: 0 }, { t: 7, pos: [0, 3, 0] }, { t: 14 }] },
+  "Idle breathe": { mode: "loop", smooth: true, keys: [{ t: 0 }, { t: 50, pos: [0, 2, 0] }, { t: 100 }] },
+  "Jump legs": { mode: "once", smooth: true, keys: [{ t: 0 }, { t: 8, rot: [-40, 0, 0], pos: [0, 4, 0] }] },
+  "Jump arms": { mode: "once", smooth: true, keys: [{ t: 0 }, { t: 8, rot: [-150, 0, 0] }] },
+};
+
+// A player (or enemy) made of parts: body, head, two arms and two legs, each a
+// "part" child that plays walk / idle / jump clips from what the root is doing.
+// Adds the meshes and clips it needs to the project; returns the new entities.
+export function addCharacter(project, name, pos, behavior = "player", color = [60, 110, 230]) {
+  const skin = [240, 200, 160], dark = color.map(c => Math.round(c * 0.6));
+  const meshIdx = (n, make) => {
+    let i = project.meshes.findIndex(m => m.name === n);
+    if (i < 0) { project.meshes.push(make()); i = project.meshes.length - 1; }
+    return i;
+  };
+  const mBody = meshIdx(`${name} body`, () => makeBox(`${name} body`, 24, 22, 14, color, { base: true }));
+  const mHead = meshIdx(`${name} head`, () => makeBox(`${name} head`, 16, 16, 16, skin, { base: true }));
+  const mArm = meshIdx(`${name} arm`, () => makeLimb(`${name} arm`, 6, 20, 6, color));
+  const mLeg = meshIdx(`${name} leg`, () => makeLimb(`${name} leg`, 8, 22, 8, dark));
+  project.anims = project.anims || [];
+  for (const [n, c] of Object.entries(RIG_ANIMS)) if (!project.anims.some(a => a.name === n)) project.anims.push({ name: n, ...JSON.parse(JSON.stringify(c)) });
+  const [x, y, z] = pos;
+  const root = newEntity(name, -1, behavior, [x, y, z], { shadow: true, params: { ...defaultParams(behavior), size: [24, 62, 16] } });
+  const part = (n, mesh, off, idle, move, air) => newEntity(`${name} ${n}`, mesh, "part", [x + off[0], y + off[1], z + off[2]],
+    { parent: name, solid: false, params: { idle: idle || "", move: move || "", air: air || "" } });
+  return [root,
+    part("body", mBody, [0, 22, 0], "Idle breathe", "Walk bob", ""),
+    part("head", mHead, [0, 44, 0], "Idle breathe", "Walk bob", ""),
+    part("arm L", mArm, [-15, 42, 0], "", "Walk swing B", "Jump arms"),
+    part("arm R", mArm, [15, 42, 0], "", "Walk swing A", "Jump arms"),
+    part("leg L", mLeg, [-6, 22, 0], "", "Walk swing A", "Jump legs"),
+    part("leg R", mLeg, [6, 22, 0], "", "Walk swing B", "Jump legs"),
+  ];
 }
 
 export function newScene(name) {

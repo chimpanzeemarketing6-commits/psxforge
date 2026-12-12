@@ -1,7 +1,7 @@
 // PSXForge - software renderer that mimics the PlayStation GPU/GTE:
 // 320x240, integer vertex snapping, affine texture mapping, ordering-table
 // depth sorting (no z-buffer), 15-bit colour with 4x4 ordered dithering.
-import { ONE, isin, icos, rotMatrix, FACE_DOUBLE, FACE_UNLIT, FACE_SEMI, FACE_FLOOR } from "./compile.js";
+import { ONE, isin, icos, rotMatrix, mul3, FACE_DOUBLE, FACE_UNLIT, FACE_SEMI, FACE_FLOOR } from "./compile.js";
 
 export const W = 320, H = 240, GEOM_SCREEN = 180, NEAR_Z = 24, OT_SHIFT = 2, OT_LEN = 2048;
 const DITHER = [-4, 0, -3, 1, 2, -2, 3, -1, -3, 1, -4, 0, 3, -1, 2, -2];
@@ -48,7 +48,8 @@ export class PS1Renderer {
 
   // mesh: compiled mesh, st: {x,y,z,rx,ry,rz,scale}, scene: compiled scene
   drawMesh(mesh, st, scene, tex, id, tint) {
-    const R = rotMatrix(st.rx, st.ry, st.rz), s = st.scale / ONE;
+    // body parts (st.yawLast) turn in their own frame first, then by their facing (engine.c draw_mesh)
+    const R = st.yawLast ? mul3(rotMatrix(0, st.ry, 0), rotMatrix(st.rx, 0, st.rz)) : rotMatrix(st.rx, st.ry, st.rz), s = st.scale / ONE;
     const L = scene.light.map(v => v / ONE), amb = scene.ambient.map(v => v / 256);
     const cam = new Array(mesh.verts.length);
     for (let i = 0; i < mesh.verts.length; i++) {
