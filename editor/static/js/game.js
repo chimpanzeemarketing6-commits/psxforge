@@ -25,6 +25,9 @@ export function usesCard(project) {
 
 export const ST = { TITLE: 0, PLAY: 1, DEAD: 2, CLEAR: 3, WIN: 4, GAMEOVER: 5, PAUSE: 6, TALK: 7 };
 const TALK_MAX = 16;
+const P2_LEASH = 1200;   // engine.c: player 2 warps to player 1 when further away
+// engine.c PlayerSlot: the player globals player_swap() trades with the saved slot
+const SLOT = ["px", "py", "pz", "pvx", "pvy", "pvz", "grounded", "groundEnt", "airTime", "jumpBuf", "jumpCut", "pface", "player", "padNow", "padPrev"];
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
 const idiv = (a, b) => Math.trunc(a / b);
 const PAUSE_ITEMS = ["RESUME", "RESTART STAGE", "QUIT TO TITLE"];
@@ -59,6 +62,8 @@ export class Game {
     this.vars = new Int32Array(4096);
     this.rng = 12345;
     this.padNow = 0; this.padPrev = 0;
+    this.padNow2 = 0; this.padPrev2 = 0;   // controller 2
+    this.p2 = {}; this.p2Ent = -1; this.p2Turn = false;
     this.lives = project.lives || 3;
     this.coins = 0; this.score = 0;
     this.storage = opts.storage || null;
@@ -93,14 +98,21 @@ export class Game {
     if (idx < 0 || idx >= this.scenes.length) idx = 0;
     this.sceneIdx = idx;
     const sc = this.scene = this.scenes[idx];
-    this.player = -1; this.collected = 0; this.toCollect = 0; this.keys = 0;
+    this.player = -1; this.p2Ent = -1; this.collected = 0; this.toCollect = 0; this.keys = 0;
     this.msgText = null; this.msgTimer = 0;
     this.talkQ = [];
     this.ents = sc.ents.map((d, i) => {
       if (d.behavior === B.PLAYER && this.player < 0) this.player = i;
+      if (d.behavior === B.PLAYER2 && this.p2Ent < 0) this.p2Ent = i;
       if (d.behavior === B.COLLECT) this.toCollect++;
       return this.entState(i);
     });
+    if (this.player < 0) this.p2Ent = -1;
+    if (this.p2Ent >= 0) {
+      const d = sc.ents[this.p2Ent];
+      this.p2Place(d.x, d.y, d.z);
+      Object.assign(this.p2, { pface: d.ry, player: this.p2Ent, padNow: 0, padPrev: 0 });
+    }
     if (this.player >= 0) {
       const d = sc.ents[this.player];
       this.spawn = [d.x, d.y, d.z];
@@ -123,8 +135,8 @@ export class Game {
   entState(i) {
     const sc = this.scene, d = sc.ents[i];
     return { x: d.x, y: d.y, z: d.z, dx: 0, dy: 0, dz: 0, rx: d.rx, ry: d.ry, rz: d.rz, t: 0, vy: 0,
-      active: !(d.flags & FLAG_DISABLED), mode: 0, inside: false,
-      hidden: !!(d.flags & FLAG_HIDDEN), sinside: false, noscript: false,
+      active: !(d.flags & FLAG_DISABLED), mode: 0, inside: 0,
+      hidden: !!(d.flags & FLAG_HIDDEN), sinside: 0, noscript: false,
       x0: d.x, y0: d.y, z0: d.z, ox: d.x, oy: d.y, oz: d.z, pry: d.parent >= 0 ? sc.ents[d.parent].ry : 0,
       ax: 0, ay: 0, az: 0, arx: 0, ary: 0, arz: 0, scale: d.scale, at: 0,
       acur: d.behavior === B.PART ? d.p[0] : d.anim,
@@ -176,8 +188,36 @@ export class Game {
     this.px = this.spawn[0] << FP; this.py = this.spawn[1] << FP; this.pz = this.spawn[2] << FP;
     this.pvx = this.pvy = this.pvz = 0;
     this.airTime = 0; this.jumpBuf = 0;
+    if (this.p2Ent >= 0) { this.p2Place(this.spawn[0] + 48, this.spawn[1], this.spawn[2]); this.ents[this.p2Ent].active = true; }
     if (this.scene.time_limit) this.timeLeft = this.scene.time_limit * 60;
     this.fade = 255;
+  }
+
+  // ---- player 2 (engine.c player_swap / p2_place / update_player2)
+  isOther(i) { return this.p2Ent >= 0 && i === this.p2.player; }
+  swapPlayer() {
+    const t = {};
+    for (const k of SLOT) { t[k] = this[k]; this[k] = this.p2[k]; }
+    this.p2 = t;
+  }
+  p2Place(x, y, z) {
+    Object.assign(this.p2, { px: x << FP, py: y << FP, pz: z << FP, pvx: 0, pvy: 0, pvz: 0,
+      grounded: false, groundEnt: -1, airTime: 0, jumpBuf: 0, jumpCut: false });
+  }
+  updatePlayer2() {
+    if (this.p2Ent < 0 || this.state !== ST.PLAY || !this.ents[this.p2Ent].active) return;
+    this.p2.padNow = this.padNow2; this.p2.padPrev = this.padPrev2;
+    const b = this.padNow2, pb = this.padPrev2, inp = {};
+    for (const k in PAD_BITS) inp[k] = !!(b & PAD_BITS[k]);
+    [inp.stickX, inp.stickY] = this.stick2 || [0, 0];
+    this.swapPlayer(); this.p2Turn = true;
+    this.updatePlayer(inp, k => !!(b & PAD_BITS[k]) && !(pb & PAD_BITS[k]));
+    this.p2Turn = false; this.swapPlayer();
+    const dx = (this.p2.px - this.px) >> FP, dy = (this.p2.py - this.py) >> FP, dz = (this.p2.pz - this.pz) >> FP;
+    if (iabs(dx) > P2_LEASH || iabs(dy) > P2_LEASH || iabs(dz) > P2_LEASH) {
+      this.p2Place(this.px >> FP, this.py >> FP, this.pz >> FP);
+      const e = this.ents[this.p2Ent]; e.x = this.px >> FP; e.y = this.py >> FP; e.z = this.pz >> FP;
+    }
   }
 
   hurt() {
@@ -371,6 +411,7 @@ export class Game {
           while (sc.ents[r].parent >= 0 && g++ < 16) r = sc.ents[r].parent;
           let st;
           if (r === this.player) st = this.airTime > 3 ? 2 : (this.pvx || this.pvz) ? 1 : 0;
+          else if (this.isOther(r)) st = this.p2.airTime > 3 ? 2 : (this.p2.pvx || this.p2.pvz) ? 1 : 0;
           else st = (this.ents[r].dx || this.ents[r].dz) ? 1 : 0;
           const c = d.p[st] || d.p[0];
           if (c !== e.acur) { e.acur = c; e.at = 0; e.aon = true; }
@@ -387,7 +428,7 @@ export class Game {
           }
           break;
       }
-      if (e.acur && i !== this.player && this.entAnim(i)) this.animApply(i);
+      if (e.acur && i !== this.player && !this.isOther(i) && this.entAnim(i)) this.animApply(i);
       else { e.ax = e.ay = e.az = 0; e.arx = e.ary = e.arz = 0; e.scale = d.scale; }
     }
       if (this.state === ST.PLAY)
@@ -463,7 +504,7 @@ export class Game {
     const touchy = [B.COLLECT, B.PATROL, B.HAZARD, B.GOAL, B.CHECKPOINT, B.KEY, B.TRIGGER, B.CHASER, B.COIN];
     for (let i = 0; i < this.ents.length; i++) {
       const o = sc.ents[i], oe = this.ents[i];
-      if (i === this.player || !oe.active) continue;
+      if (i === this.player || this.isOther(i) || !oe.active) continue;
       const b = o.behavior;
       if (b === B.DOOR) {
         const eb = this.entBox(i);
@@ -475,8 +516,9 @@ export class Game {
       const eb = this.entBox(i);
       const inside = Game.overlap(pb, eb);
       if (b === B.TRIGGER) {
-        const fire = (o.p[2] & 2) ? (inside && pressed("cross")) : (inside && !oe.inside);
-        oe.inside = inside;
+        const bit = this.p2Turn ? 2 : 1;   // each player enters a zone on its own
+        const fire = (o.p[2] & 2) ? (inside && pressed("cross")) : (inside && !(oe.inside & bit));
+        oe.inside = inside ? oe.inside | bit : oe.inside & ~bit;
         if (fire) {
           this.runActions(o.p[0], o.p[1]);
           if (o.p[2] & 1) oe.active = false;
@@ -508,21 +550,22 @@ export class Game {
 
     for (let i = 0; i < this.ents.length && this.state === ST.PLAY; i++) {
       const o = sc.ents[i], oe = this.ents[i];
-      if (i === this.player || o.script < 0) continue;
+      if (i === this.player || this.isOther(i) || o.script < 0) continue;
       let inside = false;
       if (oe.active) {
         const eb = this.entBox(i);
         eb[0]--; eb[1]--; eb[2]--; eb[3]++; eb[4]++; eb[5]++;
         inside = Game.overlap(pb, eb);
       }
-      const was = oe.sinside;
-      oe.sinside = inside;
+      const bit = this.p2Turn ? 2 : 1;
+      const was = oe.sinside & bit;
+      oe.sinside = inside ? oe.sinside | bit : oe.sinside & ~bit;
       if (inside && !was) scriptCall(this, i, CB.ENTER, this.player);
       if (!inside && was) scriptCall(this, i, CB.EXIT, this.player);
       if (inside && pressed("cross") && oe.active) scriptCall(this, i, CB.INTERACT, this.player);
     }
 
-    if (sc.time_limit && this.state === ST.PLAY) {
+    if (sc.time_limit && this.state === ST.PLAY && !this.p2Turn) {
       if (--this.timeLeft <= 0) this.hurt();
     }
   }
@@ -540,7 +583,13 @@ export class Game {
       if (inp.l1) this.camYaw -= 40;
       if (inp.r1) this.camYaw += 40;
     }
-    if (this.player >= 0) this.camAt = [this.px >> FP, (this.py >> FP) - idiv(sc.cam_height, 3), this.pz >> FP];
+    if (this.player >= 0) {
+      let ax = this.px >> FP, ay = this.py >> FP, az = this.pz >> FP;
+      if (this.p2Ent >= 0 && this.ents[this.p2Ent].active) {   // two players: look between them
+        ax = (ax + (this.p2.px >> FP)) >> 1; ay = (ay + (this.p2.py >> FP)) >> 1; az = (az + (this.p2.pz >> FP)) >> 1;
+      }
+      this.camAt = [ax, ay - idiv(sc.cam_height, 3), az];
+    }
     if (sc.cam_mode === 1 || this.player < 0) {
       this.camEye = sc.cam_pos.slice();
       if (this.player < 0) this.camAt = [0, 0, 0];
@@ -648,6 +697,10 @@ export class Game {
     this.padPrev = this.padNow;
     this.padNow = 0;
     for (const k in PAD_BITS) if (inp[k]) this.padNow |= PAD_BITS[k];
+    this.padPrev2 = this.padNow2;
+    this.padNow2 = 0;
+    if (inp.p2) for (const k in PAD_BITS) if (inp.p2[k]) this.padNow2 |= PAD_BITS[k];
+    this.stick2 = inp.p2 ? [inp.p2.stickX || 0, inp.p2.stickY || 0] : [0, 0];
     switch (this.state) {
       case ST.TITLE:
         this.camYaw += 6; this.updateEntities(); this.snapCamera();
@@ -667,6 +720,7 @@ export class Game {
         break;
       case ST.PLAY:
         this.updateEntities(); this.updatePlayer(inp, pressed);
+        this.updatePlayer2();
         updateTree(this);
         if (this.msgTimer > 0) this.msgTimer--;
         if (this.pendingScene >= 0) {

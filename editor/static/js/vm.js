@@ -14,7 +14,7 @@ const OPS = ["NOP", "PUSH8", "PUSH16", "PUSH32", "POP", "DUP", "LDL", "STL", "LD
   "PRINTS", "PRINTI", "PRINTNL"];
 const O = Object.fromEntries(OPS.map((n, i) => [n, i]));
 const VM_STACK = 160, VM_FRAMES = 16, VM_BUDGET = 20000, FP = 8, COYOTE = 6;
-const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0];
+const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1];
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
 const idiv = (a, b) => Math.trunc(a / b);
 
@@ -52,7 +52,7 @@ export function updateTree(g) {
   for (let depth = 1; depth <= sc.max_depth; depth++) {
     for (let i = 0; i < ents.length; i++) {
       const d = sc.ents[i];
-      if (d.depth !== depth || d.parent < 0 || i === g.player) continue;
+      if (d.depth !== depth || d.parent < 0 || i === g.player || g.isOther(i)) continue;
       const pd = sc.ents[d.parent], e = ents[i];
       let qx, qy, qz, qry;
       if (d.parent === g.player) { qx = g.px >> FP; qy = g.py >> FP; qz = g.pz >> FP; qry = g.pface; }
@@ -85,6 +85,7 @@ function getPos(g, i) {
 }
 function setPos(g, i, x, y, z) {
   if (i === g.player) { g.px = x << FP; g.py = y << FP; g.pz = z << FP; }
+  else if (g.isOther(i)) { g.p2.px = x << FP; g.p2.py = y << FP; g.p2.pz = z << FP; }
   const e = g.ents[i];
   e.x = x; e.y = y; e.z = z;
 }
@@ -98,15 +99,15 @@ function propGet(g, i, p) {
     case 1: return -y | 0;
     case 2: return -z | 0;
     case 3: return angToDeg(e.rx);
-    case 4: return angToDeg(-(i === g.player ? g.pface : e.ry));
+    case 4: return angToDeg(-(i === g.player ? g.pface : g.isOther(i) ? g.p2.pface : e.ry));
     case 5: return angToDeg(-e.rz);
     case 6: return e.active ? 1 : 0;
     case 7: return e.hidden ? 0 : 1;
-    case 8: return i === g.player ? -(g.pvy >> FP) | 0 : 0;
-    case 9: return i === g.player ? (g.grounded ? 1 : 0) : 0;
-    case 10: return i === g.player ? g.spawn[0] : e.x0;
-    case 11: return -(i === g.player ? g.spawn[1] : e.y0) | 0;
-    case 12: return -(i === g.player ? g.spawn[2] : e.z0) | 0;
+    case 8: return i === g.player ? -(g.pvy >> FP) | 0 : g.isOther(i) ? -(g.p2.pvy >> FP) | 0 : 0;
+    case 9: return i === g.player ? (g.grounded ? 1 : 0) : g.isOther(i) ? (g.p2.grounded ? 1 : 0) : 0;
+    case 10: return i === g.player || g.isOther(i) ? g.spawn[0] : e.x0;
+    case 11: return -(i === g.player || g.isOther(i) ? g.spawn[1] : e.y0) | 0;
+    case 12: return -(i === g.player || g.isOther(i) ? g.spawn[2] : e.z0) | 0;
   }
   return 0;
 }
@@ -120,14 +121,21 @@ function propSet(g, i, p, v) {
     case 1: setPos(g, i, x, -v | 0, z); break;
     case 2: setPos(g, i, x, y, -v | 0); break;
     case 3: e.rx = s16(degToAng(v)); break;
-    case 4: if (i === g.player) g.pface = s16(-degToAng(v)); e.ry = s16(-degToAng(v)); break;
+    case 4:
+      if (i === g.player) g.pface = s16(-degToAng(v));
+      else if (g.isOther(i)) g.p2.pface = s16(-degToAng(v));
+      e.ry = s16(-degToAng(v)); break;
     case 5: e.rz = s16(-degToAng(v)); break;
     case 6: g.setActive(i, v !== 0); break;
     case 7: e.hidden = v === 0; break;
     case 8:
-      if (i !== g.player) break;
-      g.pvy = -(v << FP) | 0; g.jumpCut = false;
-      if (v > 0) { g.grounded = false; g.airTime = COYOTE + 1; }
+      if (i === g.player) {
+        g.pvy = -(v << FP) | 0; g.jumpCut = false;
+        if (v > 0) { g.grounded = false; g.airTime = COYOTE + 1; }
+      } else if (g.isOther(i)) {
+        g.p2.pvy = -(v << FP) | 0; g.p2.jumpCut = false;
+        if (v > 0) { g.p2.grounded = false; g.p2.airTime = COYOTE + 1; }
+      }
       break;
   }
 }
@@ -240,6 +248,9 @@ function builtin(g, id, self, s, a) {
       return 0;
     }
     case 36: return g.talkQ.length > 0 ? 1 : 0;
+    case 37: return g.p2Ent;
+    case 38: return (g.padNow2 & a[0]) !== 0 ? 1 : 0;
+    case 39: return (g.padNow2 & a[0]) && !(g.padPrev2 & a[0]) ? 1 : 0;
   }
   return 0;
 }

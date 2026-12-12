@@ -3,7 +3,7 @@
 
 export const ONE = 4096;
 export const BEHAVIORS = ["static", "player", "spinner", "collect", "patrol", "goal", "mover", "hazard",
-  "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin", "part"];
+  "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin", "part", "player2"];
 export const B = Object.fromEntries(BEHAVIORS.map((b, i) => [b.toUpperCase(), i]));
 export const ACTIONS = ["message", "enable", "disable", "toggle", "teleport", "scene", "sound",
   "checkpoint", "score", "life", "hurt", "clear", "music", "animate", "dialogue"];
@@ -157,7 +157,7 @@ export function compileEntity(e, meshes, actionRange = [0, 0], anims = []) {
   const prm = e.params || {};
   let p = [0, 0, 0, 0];
   const be = e.behavior;
-  if (be === "player") p = [prm.speed ?? 6, prm.jump ?? 14, 0, 0];
+  if (be === "player" || be === "player2") p = [prm.speed ?? 6, prm.jump ?? 14, 0, 0];
   else if (be === "spinner") p = [Math.round((prm.speed ?? 3) * ONE / 360), 0, 0, 0];
   else if (be === "patrol" || be === "mover") { const o = toEngine(prm.offset || [0, 0, 0]); p = [...o, prm.speed ?? 16]; }
   else if (be === "goal") p = [prm.alwaysOpen ? 1 : 0, 0, 0, 0];
@@ -245,7 +245,7 @@ export function sceneTree(list) {
   list.forEach((e, i) => { if (!names.has(e.name)) names.set(e.name, i); });
   const parent = list.map((e, i) => {
     let pi = e.parent && names.has(e.parent) ? names.get(e.parent) : -1;
-    if (e.behavior === "player" || pi === i) pi = -1;
+    if (e.behavior === "player" || e.behavior === "player2" || pi === i) pi = -1;
     return pi;
   });
   const depth = list.map((e, i) => {
@@ -272,7 +272,7 @@ export const MAX_POOL = 64;
 export function expandPools(list) {
   const out = [];
   for (const e of list) {
-    const n = e.behavior === "player" ? 0 : Math.max(0, Math.min(MAX_POOL, Math.trunc(+e.pool || 0)));
+    const n = e.behavior === "player" || e.behavior === "player2" ? 0 : Math.max(0, Math.min(MAX_POOL, Math.trunc(+e.pool || 0)));
     if (!n) { out.push(e); continue; }
     for (let k = 0; k < n; k++) { const c = { ...e, startDisabled: true }; delete c.pool; out.push(c); }
   }

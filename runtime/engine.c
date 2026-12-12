@@ -66,6 +66,8 @@ static uint16_t tex_clut[MAX_TEXTURES];
 
 static uint8_t  pad_buff[2][34];
 static uint16_t pad_now, pad_prev;
+static uint16_t pad2_now, pad2_prev;    /* controller port 2 (player 2) */
+static int stick2_x, stick2_y;
 /* performance meter: scanlines (root counter 1 counts hblanks) */
 static uint16_t perf_t0;
 static int perf_cpu, perf_wait, frame_lines = 263;
@@ -114,6 +116,23 @@ static int pending_scene = -1;
 static int     player = -1;
 static int32_t px, py, pz, pvx, pvy, pvz;
 static int     grounded, ground_ent, air_time, jump_buf, jump_cut;
+
+/* Player 2: the engine has one set of player globals (px, grounded, ...,
+ * player, the pad). player_swap() trades them with this slot, so
+ * update_player() runs for either player; the slot always holds the one that
+ * isn't loaded ("the other player"). Same as game.js swapPlayer(). */
+typedef struct {
+	int32_t px, py, pz, pvx, pvy, pvz;
+	int grounded, ground_ent, air_time, jump_buf, jump_cut, pface, player;
+	uint16_t pad_now, pad_prev;
+	int stick_x, stick_y;
+} PlayerSlot;
+static PlayerSlot p2;
+static int p2_ent = -1;      /* player 2's entity, -1 = no player 2 */
+static int p2_turn;          /* update_player() is running for player 2 */
+#define IS_OTHER(i) (p2_ent >= 0 && (i) == p2.player)
+#define P2_LEASH 1200        /* player 2 warps to player 1 when further away */
+static void p2_place(int32_t x, int32_t y, int32_t z);
 static int16_t pface;
 static int32_t spawn_x, spawn_y, spawn_z;
 
@@ -601,7 +620,23 @@ static void input_init(void) {
 	ChangeClearPAD(0);              /* after StartCARD(), which turns it back on */
 }
 
+static void read_pad(const uint8_t *buf, uint16_t *now, int *sx, int *sy) {
+	const PADTYPE *pad = (const PADTYPE *)buf;
+	*now = 0; *sx = *sy = 0;
+	if (pad->stat != 0) return;
+	if (pad->type == PAD_ID_DIGITAL || pad->type == PAD_ID_ANALOG_STICK || pad->type == PAD_ID_ANALOG) {
+		*now = ~pad->btn;
+		if (pad->type != PAD_ID_DIGITAL) {
+			int ax = (int)pad->ls_x - 128, ay = (int)pad->ls_y - 128;
+			if (iabs(ax) > 40) *sx = ax;
+			if (iabs(ay) > 40) *sy = ay;
+		}
+	}
+}
+
 static void input_poll(void) {
+	pad2_prev = pad2_now;
+	read_pad(pad_buff[1], &pad2_now, &stick2_x, &stick2_y);
 	PADTYPE *pad = (PADTYPE *)pad_buff[0];
 	pad_prev = pad_now;
 	pad_now = 0;
@@ -991,7 +1026,7 @@ static void scene_load(int idx) {
 	scene_idx = idx;
 	scene = &g->scenes[idx];
 	load_pack(idx);
-	player = -1;
+	player = -1; p2_ent = -1;
 	collected = to_collect = 0;
 	keys = 0;
 	msg_text = 0; msg_timer = 0;
@@ -1001,7 +1036,15 @@ static void scene_load(int idx) {
 		const PFEntityDef *d = &scene->ents[i];
 		ent_reset(i);
 		if (d->behavior == BEH_PLAYER && player < 0) player = i;
+		if (d->behavior == BEH_PLAYER2 && p2_ent < 0) p2_ent = i;
 		if (d->behavior == BEH_COLLECT) to_collect++;
+	}
+	if (player < 0) p2_ent = -1;
+	if (p2_ent >= 0) {
+		const PFEntityDef *d = &scene->ents[p2_ent];
+		p2_place(d->x, d->y, d->z);
+		p2.pface = d->ry; p2.player = p2_ent;
+		p2.pad_now = p2.pad_prev = 0; p2.stick_x = p2.stick_y = 0;
 	}
 	if (player >= 0) {
 		const PFEntityDef *d = &scene->ents[player];
@@ -1030,6 +1073,10 @@ static void respawn(void) {
 	px = spawn_x << FP; py = spawn_y << FP; pz = spawn_z << FP;
 	pvx = pvy = pvz = 0;
 	air_time = 0; jump_buf = 0;
+	if (p2_ent >= 0) {
+		p2_place(spawn_x + 48, spawn_y, spawn_z);
+		ents[p2_ent].active = 1;
+	}
 	if (scene->time_limit) time_left = scene->time_limit * 60;
 	fade = 255;
 }
@@ -1220,7 +1267,7 @@ static void update_tree(void) {
 	for (int depth = 1; depth <= scene->max_depth; depth++) {
 		for (int i = 0; i < scene->nents; i++) {
 			const PFEntityDef *d = &scene->ents[i];
-			if (d->depth != depth || d->parent < 0 || i == player) continue;
+			if (d->depth != depth || d->parent < 0 || i == player || IS_OTHER(i)) continue;
 			const PFEntityDef *pd = &scene->ents[d->parent];
 			EntState *e = &ents[i];
 			int32_t qx, qy, qz; int qry;
@@ -1279,6 +1326,7 @@ static void get_pos(int i, int32_t *x, int32_t *y, int32_t *z) {
 }
 static void set_pos(int i, int32_t x, int32_t y, int32_t z) {
 	if (i == player) { px = x << FP; py = y << FP; pz = z << FP; }
+	else if (IS_OTHER(i)) { p2.px = x << FP; p2.py = y << FP; p2.pz = z << FP; }
 	ents[i].x = x; ents[i].y = y; ents[i].z = z;
 }
 
@@ -1292,15 +1340,15 @@ static int32_t prop_get(int i, int p) {
 	case 1: return -y;
 	case 2: return -z;
 	case 3: return ang_to_deg(e->rx);
-	case 4: return ang_to_deg(-(i == player ? pface : e->ry));
+	case 4: return ang_to_deg(-(i == player ? pface : IS_OTHER(i) ? p2.pface : e->ry));
 	case 5: return ang_to_deg(-e->rz);
 	case 6: return e->active;
 	case 7: return !e->hidden;
-	case 8: return i == player ? -(pvy >> FP) : 0;
-	case 9: return i == player ? grounded : 0;
-	case 10: return i == player ? spawn_x : e->x0;
-	case 11: return -(i == player ? spawn_y : e->y0);
-	case 12: return -(i == player ? spawn_z : e->z0);
+	case 8: return i == player ? -(pvy >> FP) : IS_OTHER(i) ? -(p2.pvy >> FP) : 0;
+	case 9: return i == player ? grounded : IS_OTHER(i) ? p2.grounded : 0;
+	case 10: return i == player || IS_OTHER(i) ? spawn_x : e->x0;
+	case 11: return -(i == player || IS_OTHER(i) ? spawn_y : e->y0);
+	case 12: return -(i == player || IS_OTHER(i) ? spawn_z : e->z0);
 	}
 	return 0;
 }
@@ -1315,14 +1363,21 @@ static void prop_set(int i, int p, int32_t v) {
 	case 1: set_pos(i, x, -v, z); break;
 	case 2: set_pos(i, x, y, -v); break;
 	case 3: e->rx = deg_to_ang(v); break;
-	case 4: if (i == player) pface = -deg_to_ang(v); e->ry = -deg_to_ang(v); break;
+	case 4:
+		if (i == player) pface = -deg_to_ang(v);
+		else if (IS_OTHER(i)) p2.pface = (int16_t)-deg_to_ang(v);
+		e->ry = -deg_to_ang(v); break;
 	case 5: e->rz = -deg_to_ang(v); break;
 	case 6: set_active(i, v != 0); break;
 	case 7: e->hidden = v == 0; break;
 	case 8:
-		if (i != player) break;
-		pvy = -(v << FP); jump_cut = 0;
-		if (v > 0) { grounded = 0; air_time = COYOTE + 1; }
+		if (i == player) {
+			pvy = -(v << FP); jump_cut = 0;
+			if (v > 0) { grounded = 0; air_time = COYOTE + 1; }
+		} else if (IS_OTHER(i)) {
+			p2.pvy = -(v << FP); p2.jump_cut = 0;
+			if (v > 0) { p2.grounded = 0; p2.air_time = COYOTE + 1; }
+		}
 		break;
 	}
 }
@@ -1444,11 +1499,14 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 		return 0;
 	}
 	case 36: return talk_n > 0;
+	case 37: return p2_ent;
+	case 38: return (pad2_now & a[0]) != 0;
+	case 39: return (pad2_now & a[0]) && !(pad2_prev & a[0]);
 	}
 	return 0;
 }
 
-static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0 };
+static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1 };
 
 static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 	printf("script error: %s in '%s' (object %d, at %d)\n", why, s->name, ent, pc);
@@ -1634,6 +1692,7 @@ static void update_entities(void) {
 			while (scene->ents[r].parent >= 0 && g++ < 16) r = scene->ents[r].parent;
 			int st;
 			if (r == player) st = air_time > 3 ? 2 : (pvx || pvz) ? 1 : 0;
+			else if (IS_OTHER(r)) st = p2.air_time > 3 ? 2 : (p2.pvx || p2.pvz) ? 1 : 0;
 			else st = (ents[r].dx || ents[r].dz) ? 1 : 0;
 			int c = d->p[st] ? d->p[st] : d->p[0];
 			if (c != e->acur) { e->acur = c; e->at = 0; e->aon = 1; }
@@ -1642,7 +1701,7 @@ static void update_entities(void) {
 		default:
 			break;
 		}
-		if (e->acur && i != player && ent_anim(i)) anim_apply(i);
+		if (e->acur && i != player && !IS_OTHER(i) && ent_anim(i)) anim_apply(i);
 		else { e->ax = e->ay = e->az = 0; e->arx = e->ary = e->arz = 0; e->scale = d->scale; }
 	}
 	if (state == ST_PLAY)
@@ -1652,6 +1711,38 @@ static void update_entities(void) {
 	for (int i = 0; i < scene->nents; i++) {
 		EntState *e = &ents[i];
 		e->dx = e->x - e->ox; e->dy = e->y - e->oy; e->dz = e->z - e->oz;
+	}
+}
+
+static void player_swap(void) {
+	PlayerSlot t = { px, py, pz, pvx, pvy, pvz, grounded, ground_ent, air_time, jump_buf, jump_cut, pface, player,
+	                 pad_now, pad_prev, stick_x, stick_y };
+	px = p2.px; py = p2.py; pz = p2.pz; pvx = p2.pvx; pvy = p2.pvy; pvz = p2.pvz;
+	grounded = p2.grounded; ground_ent = p2.ground_ent; air_time = p2.air_time;
+	jump_buf = p2.jump_buf; jump_cut = p2.jump_cut; pface = (int16_t)p2.pface; player = p2.player;
+	pad_now = p2.pad_now; pad_prev = p2.pad_prev; stick_x = p2.stick_x; stick_y = p2.stick_y;
+	p2 = t;
+}
+
+static void p2_place(int32_t x, int32_t y, int32_t z) {
+	p2.px = x << FP; p2.py = y << FP; p2.pz = z << FP;
+	p2.pvx = p2.pvy = p2.pvz = 0;
+	p2.grounded = 0; p2.ground_ent = -1; p2.air_time = 0; p2.jump_buf = 0; p2.jump_cut = 0;
+}
+
+static void update_player(void);
+/* Player 2's turn: its pad, its state, the same update; then a warp back to
+ * player 1 when it falls far behind (the camera only follows the middle). */
+static void update_player2(void) {
+	if (p2_ent < 0 || state != ST_PLAY || !ents[p2_ent].active) return;
+	p2.pad_now = pad2_now; p2.pad_prev = pad2_prev; p2.stick_x = stick2_x; p2.stick_y = stick2_y;
+	player_swap(); p2_turn = 1;
+	update_player();
+	p2_turn = 0; player_swap();
+	int32_t dx = (p2.px - px) >> FP, dy = (p2.py - py) >> FP, dz = (p2.pz - pz) >> FP;
+	if (iabs(dx) > P2_LEASH || iabs(dy) > P2_LEASH || iabs(dz) > P2_LEASH) {
+		p2_place(px >> FP, py >> FP, pz >> FP);
+		ents[p2_ent].x = px >> FP; ents[p2_ent].y = py >> FP; ents[p2_ent].z = pz >> FP;
 	}
 }
 
@@ -1737,7 +1828,7 @@ static void update_player(void) {
 	for (int i = 0; i < scene->nents; i++) {
 		const PFEntityDef *o = &scene->ents[i];
 		EntState *oe = &ents[i];
-		if (i == player || !oe->active) continue;
+		if (i == player || IS_OTHER(i) || !oe->active) continue;
 		int b = o->behavior;
 		if (b == BEH_DOOR) {
 			/* touching a door with the right key opens it */
@@ -1751,8 +1842,9 @@ static void update_player(void) {
 		ent_box(i, &eb);
 		int in = overlap(&pb, &eb);
 		if (b == BEH_TRIGGER) {
-			int fire = (o->p[2] & 2) ? (in && PRESSED(PAD_CROSS)) : (in && !oe->inside);
-			oe->inside = in;
+			int bit = p2_turn ? 2 : 1;      /* each player enters a zone on its own */
+			int fire = (o->p[2] & 2) ? (in && PRESSED(PAD_CROSS)) : (in && !(oe->inside & bit));
+			oe->inside = in ? oe->inside | bit : oe->inside & ~bit;
 			if (fire) {
 				run_actions(o->p[0], o->p[1]);
 				if (o->p[2] & 1) oe->active = 0;
@@ -1802,21 +1894,22 @@ static void update_player(void) {
 	for (int i = 0; i < scene->nents && state == ST_PLAY; i++) {
 		const PFEntityDef *o = &scene->ents[i];
 		EntState *oe = &ents[i];
-		if (i == player || o->script < 0) continue;
+		if (i == player || IS_OTHER(i) || o->script < 0) continue;
 		int in = 0;
 		if (oe->active) {
 			ent_box(i, &eb);
 			eb.x0--; eb.y0--; eb.z0--; eb.x1++; eb.y1++; eb.z1++;
 			in = overlap(&pb, &eb);
 		}
-		int was = oe->sinside;
-		oe->sinside = in;
+		int bit = p2_turn ? 2 : 1;
+		int was = oe->sinside & bit;
+		oe->sinside = in ? oe->sinside | bit : oe->sinside & ~bit;
 		if (in && !was) script_call(i, CB_ENTER, player);
 		if (!in && was) script_call(i, CB_EXIT, player);
 		if (in && PRESSED(PAD_CROSS) && oe->active) script_call(i, CB_INTERACT, player);
 	}
 
-	if (scene->time_limit && state == ST_PLAY) {
+	if (scene->time_limit && state == ST_PLAY && !p2_turn) {
 		if (--time_left <= 0) hurt_player();
 	}
 }
@@ -1827,9 +1920,13 @@ static void update_camera(void) {
 		if (HELD(PAD_R1) || HELD(PAD_R2)) cam_yaw += 40;
 	}
 	if (player >= 0) {
-		cam_at.vx = px >> FP;
-		cam_at.vy = (py >> FP) - scene->cam_height / 3;
-		cam_at.vz = pz >> FP;
+		int32_t ax = px >> FP, ay = py >> FP, az = pz >> FP;
+		if (p2_ent >= 0 && ents[p2_ent].active) {   /* two players: look between them */
+			ax = (ax + (p2.px >> FP)) >> 1; ay = (ay + (p2.py >> FP)) >> 1; az = (az + (p2.pz >> FP)) >> 1;
+		}
+		cam_at.vx = ax;
+		cam_at.vy = ay - scene->cam_height / 3;
+		cam_at.vz = az;
 	}
 	if (scene->cam_mode == CAM_FIXED || player < 0) {
 		cam_eye.vx = scene->cam_pos[0];
@@ -1956,7 +2053,8 @@ int main(void) {
 		case ST_PLAY:
 			update_entities();
 			update_player();
-			update_tree();      /* children of the player follow it */
+			update_player2();
+			update_tree();      /* children of the players follow them */
 			if (msg_timer > 0) msg_timer--;
 			if (pending_scene >= 0) {
 				int s = pending_scene; pending_scene = -1;

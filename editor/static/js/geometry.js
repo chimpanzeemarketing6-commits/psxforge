@@ -241,6 +241,7 @@ export const PRIMITIVES = {
   "Gem": () => makeGem("Gem"),
   "Spikes": () => makeSpikes("Spikes"),
   "Hero": () => makeHero("Hero"),
+  "Hero 2": () => makeHero("Hero 2", [220, 70, 60]),
   "Goal Flag": () => makeFlag("Goal Flag"),
   "Spring": () => makeSpring("Spring"),
   "Key": () => makeKey("Key"),
@@ -289,7 +290,7 @@ export function parseOBJ(text, name = "Model", targetSize = 160) {
 
 export function defaultParams(behavior) {
   switch (behavior) {
-    case "player": return { speed: 6, jump: 14 };
+    case "player": case "player2": return { speed: 6, jump: 14 };
     case "spinner": return { speed: 3 };
     case "patrol": return { offset: [256, 0, 0], speed: 16 };
     case "mover": return { offset: [0, 128, 0], speed: 12 };

@@ -97,6 +97,9 @@ BUILTINS = {
     "say":          (34, 2, (0, 1), (), 'say("NAME", "text"): a dialogue box; the game waits, X shows the next page. Long text becomes more pages'),
     "ask":          (35, 2, (0, 1), (), 'ask("Question?", "YES|NO"): a choice menu of 2-4 options; the answer calls _on_choice(i), 0 = the first'),
     "talking":      (36, 0, (), (), "talking(): is a dialogue box or choice menu open"),
+    "player2":      (37, 0, (), (), "player2(): the second player (a 'player2' object on controller 2), or null"),
+    "btn2":         (38, 1, (), (), "btn2(CROSS): is the button held on controller 2"),
+    "pressed2":     (39, 1, (), (), "pressed2(CROSS): was it pressed on controller 2 this frame"),
 }
 BUILTIN_DEFAULTS = {"message": {1: 180}}
 

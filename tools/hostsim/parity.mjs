@@ -42,6 +42,18 @@ while (inputs.length < +nframes) {
   }
   inputs.push(cur);
 }
+// controller 2: its own random stream, so controller 1's input stays as before
+let seed2 = (+seedArg * 7919 + 17) >>> 0;
+const rnd2 = n => { seed2 = (Math.imul(seed2, 1103515245) + 12345) >>> 0; return (seed2 >>> 16) % n; };
+const inputs2 = [];
+for (let i = 0, cur2 = 0, hold2 = 0; i < inputs.length; i++) {
+  if (hold2-- <= 0) {
+    hold2 = 5 + rnd2(40);
+    cur2 = [0, BITS.up, BITS.down, BITS.left, BITS.right, BITS.up | BITS.right][rnd2(6)];
+    if (rnd2(3) === 0) cur2 |= BITS.cross;
+  }
+  inputs2.push(i < 13 ? 0 : cur2);
+}
 
 // memory card: $PARITY_CARD names a card file both sides start from (made if
 // missing). The C run writes it; game.js gets a copy of how it was before.
@@ -55,7 +67,7 @@ const cardBefore = fs.existsSync(cardFile) ? fs.readFileSync(cardFile) : null;
 let jsCard = decodeCard(cardBefore), jsWrites = 0;
 const storage = { load: () => jsCard && jsCard.slice(), save: r => { jsCard = r.slice(); jsWrites++; return true; } };
 
-const cOut = execFileSync(bin, { input: inputs.join("\n") + "\n", maxBuffer: 1 << 28,
+const cOut = execFileSync(bin, { input: inputs.map((m, i) => `${m} ${inputs2[i]}`).join("\n") + "\n", maxBuffer: 1 << 28,
   env: { ...process.env, HOST_CARD: cardFile } }).toString().split("\n");
 
 const scenes = p.scenes.map(s => compileScene(s, p.meshes, sounds, p.scenes.length, compiled, true, p.anims || []));
@@ -65,10 +77,12 @@ const g = new Game(p, scenes, 0, false, { audio: { play() {}, music() {} },
 // PARITY_DEBUGGER=1: record script lines like the editor's debugger does, to check recording changes nothing
 const recorder = process.env.PARITY_DEBUGGER ? { call: 0, events: [] } : null;
 let recorded = 0;
-for (const m of inputs) {
+for (const [fi, m] of inputs.entries()) {
   if (recorder) { recorded += recorder.events.length; recorder.events = []; g.dbg = recorder; }
   const inp = { stickX: 0, stickY: 0 };
   for (const k in BITS) inp[k] = !!(m & BITS[k]);
+  inp.p2 = {};
+  for (const k in BITS) inp.p2[k] = !!(inputs2[fi] & BITS[k]);
   const hud = g.step(inp);
   const ents = g.scene ? g.ents.map(e => ` ${e.x},${e.y},${e.z},${e.ry & 4095},${e.active ? 1 : 0}${e.hidden ? 1 : 0}`).join("") : "";
   jsOut.push(`F ${g.frame} ${g.state} ${g.px} ${g.py} ${g.pz} ${g.pvy} ${g.score} ${g.coins} ${g.state === 0 ? -1 : g.lives} ${g.keys} ${g.collected} ${g.timeLeft} ${g.msgTimer} ${g.vmOps}${ents}`);

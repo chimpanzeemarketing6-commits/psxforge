@@ -32,7 +32,7 @@ ROOT = os.environ.get("PSXFORGE_ROOT") or os.path.join(HERE, "..")
 RUNTIME = os.path.join(ROOT, "runtime")
 
 BEHAVIORS = ["static", "player", "spinner", "collect", "patrol", "goal", "mover", "hazard",
-             "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin", "part"]
+             "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin", "part", "player2"]
 ACTIONS = ["message", "enable", "disable", "toggle", "teleport", "scene", "sound",
            "checkpoint", "score", "life", "hurt", "clear", "music", "animate", "dialogue"]
 ANIM_MODES = ["loop", "once", "pingpong"]
@@ -579,7 +579,7 @@ def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0,
 
     prm = e.get("params", {}) or {}
     p = [0, 0, 0, 0]
-    if beh == "player":
+    if beh in ("player", "player2"):
         p = [prm.get("speed", 6), prm.get("jump", 14), 0, 0]
     elif beh == "spinner":
         p = [round(prm.get("speed", 3) * ONE / 360), 0, 0, 0]
@@ -689,7 +689,7 @@ def scene_tree(elist, warnings=None):
         pi = names.get(pn, -1) if pn else -1
         if pn and pi < 0 and warnings is not None:
             warnings.append(f"'{e.get('name')}' has a parent '{pn}' that isn't in the scene")
-        if e.get("behavior") == "player" or pi == i:
+        if e.get("behavior") in ("player", "player2") or pi == i:
             pi = -1
         parent.append(pi)
     depth = [0] * len(elist)
@@ -761,7 +761,7 @@ def expand_pools(elist):
     out = []
     for e in elist:
         try:
-            n = 0 if e.get("behavior") == "player" else max(0, min(MAX_POOL, int(float(e.get("pool") or 0))))
+            n = 0 if e.get("behavior") in ("player", "player2") else max(0, min(MAX_POOL, int(float(e.get("pool") or 0))))
         except (TypeError, ValueError, OverflowError):
             n = 0
         if not n:

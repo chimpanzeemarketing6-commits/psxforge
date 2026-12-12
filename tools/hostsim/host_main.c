@@ -3,7 +3,7 @@
  * qemu-mipsel) with rendering, sound and the pad stubbed out.
  *
  * Input (stdin): one line per frame, the pad button mask (PSXScript bit
- * layout: CROSS = 1<<14 ...). Output (stdout): print() output from scripts,
+ * layout: CROSS = 1<<14 ...), optionally followed by controller 2's mask. Output (stdout): print() output from scripts,
  * plus one "F ..." state line per frame. tools/hostsim/parity.mjs runs the
  * editor's game.js on the same input and compares the two.
  */
@@ -151,10 +151,16 @@ static void next_pad(void) {
 	char line[64];
 	PADTYPE *pad = (PADTYPE *)pad_buff[0];
 	if (!fgets(line, sizeof(line), stdin)) { fflush(stdout); exit(0); }
-	unsigned mask = (unsigned)strtoul(line, 0, 10);
+	char *rest;
+	unsigned mask = (unsigned)strtoul(line, &rest, 10);
+	unsigned mask2 = (unsigned)strtoul(rest, 0, 10);   /* optional second pad */
 	pad->stat = 0;
 	pad->type = PAD_ID_DIGITAL;
 	pad->btn = (uint16_t)~mask;
+	PADTYPE *pad2 = (PADTYPE *)pad_buff[1];
+	pad2->stat = 0;
+	pad2->type = PAD_ID_DIGITAL;
+	pad2->btn = (uint16_t)~mask2;
 }
 void InitPAD(uint8_t *buff1, int len1, uint8_t *buff2, int len2) {
 	(void)buff1; (void)len1; (void)buff2; (void)len2;

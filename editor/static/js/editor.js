@@ -30,6 +30,7 @@ const unhex = h => [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16));
 const BEH_INFO = {
   static: ["Scenery. Tick 'Solid' to stand on it / bump into it.", "#8b90a0"],
   player: ["The player. D-pad/stick moves, X jumps, L1/R1 turn the camera.", "#4f8cff"],
+  player2: ["Second player, on controller 2. Shares lives, score and the camera with the player.", "#e0604f"],
   spinner: ["Decoration that spins.", "#d07ad6"],
   collect: ["Pickup. Collect them all to open the goal.", "#ffd23a"],
   patrol: ["Enemy that moves back and forth along Offset. Hurts on touch.", "#e05a5a"],
@@ -727,24 +728,41 @@ window.addEventListener("keydown", ev => {
 window.addEventListener("keyup", ev => { S.keys[ev.code] = false; });
 
 // ---------------------------------------------------------------- play mode --
+function padFrom(gp, inp) {
+  if (!gp) return;
+  const b = i => gp.buttons[i] && gp.buttons[i].pressed;
+  inp.cross ||= b(0); inp.circle ||= b(1); inp.square ||= b(2); inp.triangle ||= b(3);
+  inp.start ||= b(9); inp.select ||= b(8); inp.l1 ||= b(4); inp.r1 ||= b(5); inp.l2 ||= b(6); inp.r2 ||= b(7);
+  inp.up ||= b(12); inp.down ||= b(13); inp.left ||= b(14); inp.right ||= b(15);
+  const ax = Math.round((gp.axes[0] || 0) * 127), ay = Math.round((gp.axes[1] || 0) * 127);
+  if (Math.abs(ax) > 40) inp.stickX = ax;
+  if (Math.abs(ay) > 40) inp.stickY = ay;
+}
+function hasPlayer2() { return (S.project?.scenes || []).some(s => s.entities.some(e => e.behavior === "player2")); }
+// With a Player 2 in the project the keyboard is split: P1 on WASD + Space/J/K/U/I,
+// P2 on the arrow keys + Right Shift / Numpad 0 (X), Enter on the numpad (O), Slash (square), Period (triangle).
+// Gamepads: the first connected pad is P1, the second is P2.
 function readInput() {
-  const k = S.keys;
+  const k = S.keys, two = hasPlayer2();
   const inp = {
-    left: k.ArrowLeft || k.KeyA, right: k.ArrowRight || k.KeyD, up: k.ArrowUp || k.KeyW, down: k.ArrowDown || k.KeyS,
+    left: k.KeyA || (!two && k.ArrowLeft), right: k.KeyD || (!two && k.ArrowRight),
+    up: k.KeyW || (!two && k.ArrowUp), down: k.KeyS || (!two && k.ArrowDown),
     cross: k.Space || k.KeyJ, circle: k.KeyK, square: k.KeyU, triangle: k.KeyI, select: k.Backspace || k.Tab,
     start: k.Enter, l1: k.KeyQ, r1: k.KeyE, l2: k.KeyZ, r2: k.KeyC, stickX: 0, stickY: 0,
   };
-  const gp = navigator.getGamepads ? [...navigator.getGamepads()].find(Boolean) : null;
-  if (gp) {
-    const b = i => gp.buttons[i] && gp.buttons[i].pressed;
-    inp.cross ||= b(0); inp.circle ||= b(1); inp.square ||= b(2); inp.triangle ||= b(3);
-    inp.start ||= b(9); inp.select ||= b(8); inp.l1 ||= b(4); inp.r1 ||= b(5); inp.l2 ||= b(6); inp.r2 ||= b(7);
-    inp.up ||= b(12); inp.down ||= b(13); inp.left ||= b(14); inp.right ||= b(15);
-    const ax = Math.round((gp.axes[0] || 0) * 127), ay = Math.round((gp.axes[1] || 0) * 127);
-    if (Math.abs(ax) > 40) inp.stickX = ax;
-    if (Math.abs(ay) > 40) inp.stickY = ay;
+  const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : [];
+  padFrom(pads[0], inp);
+  if (two) {
+    const p2 = {
+      left: k.ArrowLeft, right: k.ArrowRight, up: k.ArrowUp, down: k.ArrowDown,
+      cross: k.ShiftRight || k.Numpad0, circle: k.NumpadEnter, square: k.Slash, triangle: k.Period,
+      start: false, select: false, l1: false, r1: false, l2: false, r2: false, stickX: 0, stickY: 0,
+    };
+    padFrom(pads[1], p2);
+    for (const key in p2) if (typeof p2[key] !== "number") p2[key] = !!p2[key];
+    inp.p2 = p2;
   }
-  for (const key in inp) if (typeof inp[key] !== "number") inp[key] = !!inp[key];
+  for (const key in inp) if (typeof inp[key] !== "number" && key !== "p2") inp[key] = !!inp[key];
   return inp;
 }
 
@@ -788,6 +806,9 @@ async function startPlay(fromTitle = false, spawn = null) {
   }
   S.keys = {};
   renderer.accurate = true;
+  $("#playBanner").textContent = hasPlayer2()
+    ? "PLAY MODE — P1: WASD move · Space ✕ · K ○ · U □ · I △ · Q/E L1/R1  |  P2: Arrows move · R-Shift/Num0 ✕ · NumEnter ○ · / □ · . △  |  Enter start · Esc stop"
+    : "PLAY MODE — Arrows/WASD move · Space ✕ · K ○ · U □ · I △ · Q/E L1/R1 · Z/C L2/R2 · Enter start · Esc stop";
   $("#playBanner").hidden = false; $("#gizmoBar").hidden = true;
   $("#btnPlay").textContent = "■ Stop";
   document.activeElement.blur();
@@ -864,7 +885,7 @@ function meshIndexByName(name, factory) {
   return i;
 }
 const ADD = {
-  "Player": ["player", "Hero"], "Ground": ["static", "Ground"], "Block": ["static", "Cube"], "Platform": ["static", "Platform"],
+  "Player": ["player", "Hero"], "Player 2": ["player2", "Hero 2"], "Ground": ["static", "Ground"], "Block": ["static", "Cube"], "Platform": ["static", "Platform"],
   "Moving platform": ["mover", "Platform"], "Gem": ["collect", "Gem"], "Enemy": ["patrol", "Sphere"],
   "Spikes": ["hazard", "Spikes"], "Goal": ["goal", "Goal Flag"], "Decoration": ["spinner", "Cone"],
   "Ramp": ["static", "Ramp"], "Pillar": ["static", "Pillar"],
@@ -892,6 +913,11 @@ function addEntity(label) {
     const i = scene().entities.findIndex(e => e.behavior === "player");
     if (i >= 0) { select("entity", i); focusSelected(); return toast("This scene already has a player"); }
   }
+  if (beh === "player2") {
+    const i = scene().entities.findIndex(e => e.behavior === "player2");
+    if (i >= 0) { select("entity", i); focusSelected(); return toast("This scene already has a Player 2"); }
+    if (!scene().entities.some(e => e.behavior === "player")) return toast("Add a Player first: Player 2 joins the main player");
+  }
   if (label.startsWith("Character")) return addRig(beh);
   mutate(() => {
     const mi = meshName ? meshIndexByName(meshName, PRIMITIVES[meshName]) : -1;
@@ -900,7 +926,8 @@ function addEntity(label) {
     pos[1] = { collect: 60, patrol: 40, coin: 40, key: 40 }[beh] ?? (label === "Falling block" ? 128 : 0);
     const taken = scene().entities.some(e => e.name === label);
     const ent = newEntity(taken ? uniqueName(label) : label, mi, beh, pos);
-    if (["player", "chaser", "patrol"].includes(beh)) ent.shadow = true;
+    if (beh === "player2") { const pl = scene().entities.find(e => e.behavior === "player"); ent.pos = [pl.pos[0] + 96, pl.pos[1], pl.pos[2]]; }
+    if (["player", "player2", "chaser", "patrol"].includes(beh)) ent.shadow = true;
     if (beh === "chaser" || beh === "patrol") ent.stompable = beh === "chaser";
     if (label === "Switch") Object.assign(ent.params, { pressX: true, once: false });
     if (beh === "trigger") ent.actions = [{ type: "message", text: label === "Switch" ? "CLICK!" : "HELLO!" }];
@@ -1181,7 +1208,7 @@ function renderInspector() {
       field("Starts disabled", checkIn(e.startDisabled, v => e.startDisabled = v)),
     );
     if (e.startDisabled) ins.append(el("div", { class: "help" }, "Not there when the stage starts. A trigger's Enable/Toggle action brings it in."));
-    if (e.behavior !== "player") {
+    if (e.behavior !== "player" && e.behavior !== "player2") {
       ins.append(field("Spawn pool", numIn(e.pool || 0, v => { v = Math.max(0, Math.min(64, Math.trunc(v) || 0)); if (v) e.pool = v; else delete e.pool; })));
       if (e.pool) ins.append(el("div", { class: "help" }, `A template: the game gets ${e.pool} hidden cop${e.pool > 1 ? "ies" : "y"} of this object. A script brings one in with spawn("${e.name}", x, y, z), and destroy() puts it back.`));
       if (e.behavior !== "part") ins.append(...animSection(e, idx));
@@ -1209,7 +1236,8 @@ function renderInspector() {
       if (e.mesh < 0 && !e.box) ins.append(field("Zone size", vecIn(pr.size || [128, 128, 128], v => pr.size = v.map(x => Math.max(8, x)), 16)));
       ins.append(actionsEditor(e, sounds));
     }
-    if (e.behavior === "player") ins.append(field("Run speed", numIn(pr.speed ?? 6, v => pr.speed = v)), field("Jump power", numIn(pr.jump ?? 14, v => pr.jump = v)));
+    if (e.behavior === "player2") ins.append(el("div", { class: "help" }, "Controlled by the second controller (in play mode: arrow keys + Right Shift, or a second gamepad). Shares lives, score and the camera with Player 1; if it falls too far behind it is brought back next to Player 1."));
+    if (e.behavior === "player" || e.behavior === "player2") ins.append(field("Run speed", numIn(pr.speed ?? 6, v => pr.speed = v)), field("Jump power", numIn(pr.jump ?? 14, v => pr.jump = v)));
     if (e.behavior === "spinner") ins.append(field("Spin °/frame", numIn(pr.speed ?? 3, v => pr.speed = v)));
     if (e.behavior === "patrol" || e.behavior === "mover") ins.append(field("Offset", vecIn(pr.offset || [0, 0, 0], v => pr.offset = v, 16)), field("Speed", numIn(pr.speed ?? 16, v => pr.speed = v)));
     if (e.behavior === "goal") ins.append(field("Always open", checkIn(pr.alwaysOpen, v => pr.alwaysOpen = v)));
@@ -1671,11 +1699,12 @@ function insertBundle(b, what = "Pasted") {
     const t = fromEngine(S.cam.target);
     const off = [snapV(t[0] - c[0]), 0, snapV(t[2] - c[1])];
     const first = ents.length;
-    const hasPlayer = ents.some(e => e.behavior === "player");
+    const hasPlayer = ents.some(e => e.behavior === "player"), hasP2 = ents.some(e => e.behavior === "player2");
     const oldNames = b.ents.map(e => e.name);
     for (const e0 of b.ents) {
       const e = JSON.parse(JSON.stringify(e0));
       if (e.behavior === "player" && hasPlayer) { e.behavior = "static"; e.params = {}; notes.push(`"${e.name}" became a static object (the scene already has a player)`); }
+      if (e.behavior === "player2" && hasP2) { e.behavior = "static"; e.params = {}; notes.push(`"${e.name}" became a static object (the scene already has a Player 2)`); }
       e.mesh = e.mesh >= 0 ? meshMap[e.mesh] ?? -1 : -1;
       if (e.script) e.script = scriptMap.get(e.script) ?? e.script;
       if (e.anim) e.anim = animMap.get(e.anim) ?? e.anim;
@@ -1751,7 +1780,7 @@ function instanceRoot(ents, inst) {
 }
 // Root + its children, minus the player and members of other instances.
 function prefabGroup(ents, rootIdx, inst) {
-  return withChildren([rootIdx]).filter(i => ents[i].behavior !== "player" && (!ents[i].prefab || ents[i].prefab.inst === inst || i === rootIdx))
+  return withChildren([rootIdx]).filter(i => !["player", "player2"].includes(ents[i].behavior) && (!ents[i].prefab || ents[i].prefab.inst === inst || i === rootIdx))
     .sort((a, b) => (a === rootIdx ? -1 : b === rootIdx ? 1 : a - b));
 }
 function buildDef(ents, idxs, keyOf) {
@@ -1821,7 +1850,7 @@ function allInstances(name, skip) {
 
 function savePrefab(idx) {
   const ents = scene().entities, root = ents[idx];
-  if (root.behavior === "player") return toast("The player can't be a prefab (there is only one per scene).");
+  if (root.behavior === "player" || root.behavior === "player2") return toast("The player can't be a prefab (there is only one per scene).");
   let name = prompt("Prefab name:", freshName(root.prefab ? root.name.replace(/ \d+$/, "") : root.name, new Set(prefabList().map(p => p.name))));
   if (name === null) return;
   name = name.trim().slice(0, 40);
@@ -2363,7 +2392,7 @@ async function checkSDK() {
 // Parents are referenced by name (entity.parent); positions stay in world space.
 function parentIdx(ents, i) {
   const pn = ents[i].parent;
-  if (!pn || ents[i].behavior === "player") return -1;
+  if (!pn || ents[i].behavior === "player" || ents[i].behavior === "player2") return -1;
   const j = ents.findIndex(x => x.name === pn);
   return j === i ? -1 : j;
 }
@@ -2381,7 +2410,7 @@ const withChildren = idxs => [...new Set([...idxs, ...descendants(scene().entiti
 
 function reparent(idxs, target) {
   const ents = scene().entities;
-  const ok = idxs.filter(i => i !== target && ents[i].behavior !== "player" && !descendants(ents, [i]).has(target));
+  const ok = idxs.filter(i => i !== target && !["player", "player2"].includes(ents[i].behavior) && !descendants(ents, [i]).has(target));
   if (!ok.length) { toast(target >= 0 ? "Can't put an object inside itself or its own children." : "Nothing to move."); return; }
   if (target >= 0 && ents.filter(x => x.name === ents[target].name).length > 1) toast(`Several objects are named "${ents[target].name}": rename it so children find the right parent.`, 3500);
   mutate(() => ok.forEach(i => { if (target >= 0) ents[i].parent = ents[target].name; else delete ents[i].parent; }));
@@ -2450,7 +2479,7 @@ function renderEntityTree() {
 }
 
 function parentField(e, idx) {
-  if (e.behavior === "player") return el("div", { class: "help" }, "The player can't have a parent (but other objects can be children of the player).");
+  if (e.behavior === "player" || e.behavior === "player2") return el("div", { class: "help" }, "The player can't have a parent (but other objects can be children of the player).");
   const ents = scene().entities, desc = descendants(ents, [idx]);
   const opts = [["", "(none — top level)"]];
   ents.forEach((x, i) => { if (i !== idx && !desc.has(i)) opts.push([x.name, x.name]); });

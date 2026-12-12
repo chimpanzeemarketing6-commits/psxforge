@@ -60,6 +60,9 @@ export function validateProject(p) {
     const players = ents.map((e, i) => [e, i]).filter(([e]) => e.behavior === "player");
     if (!players.length) add("warn", `"${s.name}": no player — the camera will be fixed and the stage can't be finished.`, { scene: si });
     if (players.length > 1) players.slice(1).forEach(([e, i]) => add("error", `"${s.name}": extra player "${e.name}" — only the first player is used.`, where(i)));
+    const p2s = ents.map((e, i) => [e, i]).filter(([e]) => e.behavior === "player2");
+    if (p2s.length && !players.length) add("warn", `"${s.name}": "${p2s[0][0].name}" is Player 2 but the scene has no Player — it won't appear.`, where(p2s[0][1]));
+    if (p2s.length > 1) p2s.slice(1).forEach(([e, i]) => add("error", `"${s.name}": extra Player 2 "${e.name}" — only the first is used.`, where(i)));
     if (!ents.some(e => e.behavior === "goal") && !allActs.some(a => a.type === "clear" || a.type === "scene")) add("warn", `"${s.name}": no goal, so the stage can never be cleared.`, { scene: si });
     const total = expandPools(ents).length;
     if (total > 256) add("error", `"${s.name}": ${total} entities${total > ents.length ? " counting spawn-pool copies" : ""} (max 256).`, { scene: si });
@@ -103,14 +106,14 @@ export function validateProject(p) {
         if (!e.parent) add("info", `Body part "${e.name}" has no parent, so it acts on its own movement.`, where(i));
       }
       if (e.anim && e.behavior === "player") add("info", `"${e.name}": the player ignores animation clips.`, where(i));
-      if (e.parent && e.behavior !== "player") {
+      if (e.parent && e.behavior !== "player" && e.behavior !== "player2") {
         if (!names.has(e.parent)) add("warn", `"${e.name}" has parent "${e.parent}", which isn't in this scene.`, where(i));
         else if (tree.depth[i] < 0) add("error", `"${e.name}" is inside itself (a parent loop) or nested more than 15 levels deep.`, where(i));
         else if (ents.filter(x => x.name === e.parent).length > 1) add("warn", `"${e.name}": several objects are named "${e.parent}"; the first one is its parent.`, where(i));
       }
       if (e.pool > 0 && ents.some(x => x.parent === e.name)) add("warn", `"${e.name}" has a spawn pool and children; only the first copy gets the children.`, where(i));
-      if (e.pool > 0 && e.behavior === "player") add("warn", "The player can't have a spawn pool.", where(i));
-      if (e.parent && e.behavior === "player") add("info", `The player ignores its parent "${e.parent}".`, where(i));
+      if (e.pool > 0 && (e.behavior === "player" || e.behavior === "player2")) add("warn", "The player can't have a spawn pool.", where(i));
+      if (e.parent && (e.behavior === "player" || e.behavior === "player2")) add("info", `The player ignores its parent "${e.parent}".`, where(i));
       if (e.startDisabled && !anyScript && !allActs.some(a => (a.type === "enable" || a.type === "toggle") && a.target === e.name))
         add("info", `"${e.name}" starts disabled and no trigger enables it.`, where(i));
     });

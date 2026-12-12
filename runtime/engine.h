@@ -153,6 +153,7 @@ enum {
 	BEH_COIN,         /* +1 coin, +p0 score; 100 coins = extra life           */
 	BEH_PART,         /* body part: plays clip p0 / p1 / p2 (+1) while its root
 	                     object stands / moves / is in the air; turns yaw-last */
+	BEH_PLAYER2,      /* second player on controller port 2: p0 speed, p1 jump */
 	BEH_COUNT
 };
 
