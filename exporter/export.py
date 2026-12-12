@@ -52,14 +52,14 @@ def clamp(v, lo, hi):
 
 
 def i16(v, what):
-    v = int(round(v))
+    v = jround(v)
     if v < -32768 or v > 32767:
         raise ExportError(f"{what} = {v} is out of the PS1's 16-bit range (-32768..32767)")
     return v
 
 
 def deg_to_ang(d):
-    return int(round(d * ONE / 360.0)) % ONE
+    return jround(d * ONE / 360.0) % ONE
 
 
 def c_str(s):
@@ -70,7 +70,7 @@ def c_str(s):
 def rgb(c, default=(128, 128, 128)):
     if not c:
         c = default
-    return [clamp(int(round(x)), 0, 255) for x in c[:3]]
+    return [clamp(jround(x), 0, 255) for x in c[:3]]
 
 
 def normalize(v):
@@ -394,14 +394,14 @@ def export_mesh(m, idx, textures, warnings):
         w = [pc[i] - pa[i] for i in range(3)]
         n = normalize([u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]])
         n = to_engine(n)
-        nx, ny, nz = (int(round(x * ONE)) for x in n)
+        nx, ny, nz = (jround(x * ONE) for x in n)
         col = rgb(f.get("color") or m.get("color"), (200, 200, 200))
         if tex >= 0:
             col = [int(x * 128 / 255) for x in col]  # 128 = neutral for textured prims
         uvs = []
         for uv in f["uv"]:
-            uu = clamp(int(round(float(uv[0]) * (tw - 1))), 0, 255)
-            vv = clamp(int(round((1.0 - float(uv[1])) * (th - 1))), 0, 255)
+            uu = clamp(jround(float(uv[0]) * (tw - 1)), 0, 255)
+            vv = clamp(jround((1.0 - float(uv[1])) * (th - 1)), 0, 255)
             uvs += [uu, vv]
         flines.append(f"{{{{{a},{b},{c}}},{{{','.join(map(str, uvs))}}},{col[0]},{col[1]},{col[2]},{flags_base},{nx},{ny},{nz}}}")
 
@@ -499,7 +499,7 @@ def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0)
         p = [prm.get("score", 10), 0, 0, 0]
 
     what = f"entity '{e.get('name')}'"
-    pos = [int(round(x)) for x in pos]
+    pos = [jround(x) for x in pos]
     vals = [mesh, bidx, flags, *pos,
             deg_to_ang(rot[0]), -deg_to_ang(rot[1]) % ONE, -deg_to_ang(rot[2]) % ONE,
             i16(scale * ONE, what + " scale"),
@@ -731,10 +731,10 @@ def export_scene(s, idx, meshes, warnings, sounds=(), scenes=(), scripts=()):
     entry = ("\t{ %s, scene%d_ents, %d, {%d,%d,%d}, {%d,%d,%d}, {%d,%d,%d}, %d, %d, %d, %d, {%d,%d,%d}, %d, %d, "
              "%d, {%d,%d,%d}, %d, %d, %d, %d, %s, %d, %s, %d, %s, %d, %d, scene%d_names }" % (
         c_str(s.get("name", f"Scene {idx+1}")[:38]), idx, len(ents), *bg, *amb,
-        *[int(round(x * ONE)) for x in L],
+        *[jround(x * ONE) for x in L],
         mode, int(cam.get("dist", 500)), int(cam.get("height", 220)),
         -deg_to_ang(float(cam.get("yaw", 0))) % ONE,
-        *[int(round(x)) for x in cpos],
+        *[jround(x) for x in cpos],
         int(-s.get("killY", -1500)), int(s.get("drawDist", 8000)),
         fog_on, *rgb(fog.get("color"), (110, 110, 130)), fog_near, fog_far,
         clamp(int(s.get("timeLimit", 0) or 0), 0, 9999), sound_index(sounds, s.get("music")),

@@ -39,9 +39,11 @@ Press **?** or **F1** in the editor for the full shortcut list.
 
 - **Selection:** click to select. Ctrl-click adds or removes entities. Shift-click in the list selects a range. Ctrl+A selects everything that isn't locked.
 - **Moving:** drag moves the selection on the ground plane, and Shift+drag moves it up or down. Groups move together.
+- **Gizmos:** **W** shows move arrows, **E** rotate rings and **T** scale handles on the selection (buttons for these sit at the top of the viewport). Drag an arrow or ring to move, turn or scale along one axis, and the children come along. Each drag is one undo step.
 - **Precise placement:** arrow keys and PgUp/PgDn nudge by the snap size (Shift = ×4). Set the snap size in the status bar. **R** rotates 90°; a group turns around the last-clicked entity.
 - **End** drops the selection onto the surface below. The multi-select inspector can also align entities on X, Y or Z, or set mesh, behaviour, scale and Solid for all of them at once.
 - **Clipboard:** Ctrl+C / X / V copy, cut and paste entities. The meshes and textures they use come with them, so you can paste between scenes and between projects.
+- **Prefabs:** select an object and click **Save as prefab** in the Inspector. It and its children become a reusable prefab, listed on the Assets tab; click one there to place a copy. See [Prefabs](#prefabs).
 - **Hide and lock:** **H** hides entities in the editor only, and Alt+H shows them all. **L** locks entities so clicks go through them. Both are also icons in the entity list. The filter box searches by name or behaviour; press Esc to clear it.
 - **Camera:** 1 / 3 / 7 switch to front, side and top views (add Ctrl for the opposite side). F focuses the selection and Home frames the whole scene.
 - **Playing:** P plays the current scene. **Shift+P** plays from wherever the view is centred, so you can test a tricky jump without replaying the stage.
@@ -124,9 +126,23 @@ func _on_enter(other):       # the player touched this object
 
 **Properties** (editor axes, Y up, angles in degrees): `x y z rx ry rz active visible vel_y`, plus read-only `grounded start_x start_y start_z`. **Game values:** `score coins lives keys gems time_left`, plus read-only `frame scene`.
 
-**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
+**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)`, `spawn("Name", x, y, z)` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
 
 **Limits:** each callback may run 20,000 instructions per frame, with 16 nested calls, 128 object variables and 64 locals per script, and 4,096 script variables per scene. The compiler is `exporter/psxscript.py`; run `python3 exporter/psxscript.py file.psx` to compile one from the command line.
+
+**Spawning at runtime:** the PS1 has no memory to spare for creating objects on the fly, so PSXForge uses **spawn pools**. Give an object (a bullet, a particle, an enemy) a **Spawn pool** size N in the Inspector. The game then holds N hidden copies of it. `spawn("Bullet", x, y, z)` wakes the first free copy at that spot, resets it, runs its `_ready()` and returns it, or returns `null` when all N are in use. `destroy(obj)` puts a copy back in the pool. A pool can hold up to 64 copies, and the copies count towards the 256-object limit. The player can't be pooled. The **turret** script in scripting_demo shows this.
+
+**Performance:** tick **Perf meter** in the Game settings to draw `CPU nn% GPU nn%` and `SCRIPT nnnn OPS` in a corner of the screen, on the PS1 and in Play mode. On hardware, CPU is the share of the frame spent in game logic and drawing setup, measured with root counter 1, and GPU is the time spent waiting for drawing to finish. While Play mode runs, the status bar estimates the scripts' share of the PS1's CPU time. Measured on the real runtime compiled for the R3000, one script instruction costs about 60 MIPS instructions with dispatch, so 1,000 ops per frame take about 2% of the CPU at 60 fps. The scripting_demo scripts use about 1%.
+
+## Prefabs
+
+A **prefab** is a saved object plus its children: a lamp post with its light, an enemy with its shield, a planet with its moons. It works like a prefab in Unity or a saved scene in Godot.
+
+- **Save as prefab** (Inspector) saves the selected object and its children. The originals become the first **instance**.
+- **Assets tab → Prefabs:** click a prefab to place a new instance at the view centre. × deletes the prefab; its instances stay as plain objects.
+- Instances are marked ◆ in the entity list. Edit one freely, then use **Apply** to copy its changes, including added or deleted children, into the prefab and every other instance in every scene. **Revert** throws an instance's changes away, and **Unlink** turns it into plain objects. **Select all** selects the whole instance.
+- Each instance keeps its own position, rotation, parent and object names. The rest comes from the prefab. An instance turned with R or the rotate gizmo keeps its layout turned when updates arrive.
+- Prefabs exist only in the editor. The exporter sees ordinary objects, so they cost nothing on the PS1.
 
 ## Scene tree (parent / child)
 
@@ -174,6 +190,16 @@ It was compiled with PSn00bSDK and Ubuntu's `mipsel-linux-gnu` GCC 12. It has no
 - **Emulators:** open the `.cue` (or the `.exe`) in [DuckStation](https://github.com/stenzek/duckstation) or [PCSX-Redux](https://github.com/grumpycoders/pcsx-redux).
 - **Real hardware:** burn the `.bin`/`.cue` to a CD-R. The console needs a way to boot unlicensed discs, such as a modchip or a softmod like FreePSXBoot or Unirom. You can also send the `.exe` over a serial cable with Unirom/NOTPSXSerial. Some PAL and Japanese consoles also need license data in the image. See the comment in the generated `iso.xml`.
 
+### Testing the runtime on a PC (hostsim)
+
+`tools/hostsim/` compiles the **real** `runtime/engine.c` for your PC, or for MIPS under `qemu-mipsel`, with the graphics, sound and pad calls stubbed out. Each frame it prints the game state. `parity.mjs` runs the same random inputs through that binary and the editor's Play mode, then reports the first frame where they disagree. This is how Play mode is kept identical to the console:
+
+```bash
+python3 exporter/export.py projects/scripting_demo/project.json builds/sd   # same as "Export C"
+tools/hostsim/build.sh <sdk> builds/sd /tmp/sd_host        # optional 4th arg: a mipsel cross-compiler
+node tools/hostsim/parity.mjs projects/scripting_demo/project.json /tmp/sd_host 3000 1
+```
+
 ## Project layout
 
 ```
@@ -191,6 +217,7 @@ editor/static/          the GUI (no build step, no dependencies)
   default_sounds.json   the built-in sound effects
 exporter/psxscript.py   PSXScript compiler (source → bytecode), also served to the editor
 exporter/export.py      project.json → scene_data.c (incl. SPU ADPCM-encoded sounds), CMakeLists.txt, iso.xml, system.cnf
+tools/hostsim/          runs engine.c on a PC for parity tests against Play mode
 runtime/engine.c/.h     the PS1 engine: GTE transform, lighting and fog, GPU ordering tables, SPU audio, pad input,
                         physics, behaviours, trigger actions, script VM, scene tree, HUD, pause menu, game states
 projects/<name>/        saved projects (project.json)
@@ -222,4 +249,4 @@ Then add a name to `BEHAVIORS` in `exporter/export.py`, `compile.js` and the enu
 
 New trigger actions are added the same way: `ACT_*` in `engine.h` and `run_actions()` in `engine.c`, `ACTIONS` in `export.py` (`export_actions`) and `compile.js` (`compileActions`), `runActions()` in `game.js`, and the action editor in `editor.js`.
 
-Ideas for the roadmap: CD-DA/XA streamed music, gouraud vertex colours, memory-card saves, and sloped collision.
+Ideas for the roadmap: CD-DA/XA streamed music, gouraud vertex colours, memory-card saves, sloped collision, skeletal/keyframe animation, and a script debugger.

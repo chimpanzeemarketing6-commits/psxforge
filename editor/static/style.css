@@ -200,3 +200,10 @@ button.wide { width: 100%; }
 #gizmoBar { position: absolute; top: 8px; left: 8px; display: flex; flex-direction: column; gap: 2px; z-index: 2; }
 #gizmoBar button { width: 28px; height: 26px; padding: 0; background: #1f2128cc; font-size: 14px; }
 #gizmoBar button.on { background: #23468a; border-color: #4f8cff; }
+/* prefabs */
+.list li .pfx, .pfx { color: #6fb7ff; font-size: 11px; flex: none; }
+.list li .x { background: none; border: none; color: var(--dim); padding: 0 4px; cursor: pointer; font-size: 14px; }
+.list li .x:hover { color: #ff6b6b; }
+.list li.empty { color: var(--dim); cursor: default; font-size: 11px; }
+.list li.empty:hover { background: none; }
+.prefabBox { border-left: 2px solid #6fb7ff; padding-left: 6px; margin-top: 6px; }

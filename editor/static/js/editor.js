@@ -789,6 +789,8 @@ function duplicateEntity() {
       e.pos[0] += Math.max(16, snapSize() * 4); e.name = uniqueName(e.name);
       ents.push(e);
     }
+    relinkCopies(sel.map(i => ents[i].name), ents.slice(first));
+    retagCopies(ents.slice(first));
     S.sel = { kind: "entity", idx: first }; S.multi = new Set(sel.map((_, k) => first + k).slice(1));
   });
 }
@@ -818,7 +820,7 @@ function deleteMesh(i) {
   if (users && !confirm(`${users} entities use this mesh; they'll become invisible. Delete?`)) return;
   mutate(() => {
     S.project.meshes.splice(i, 1);
-    for (const s of S.project.scenes) for (const e of s.entities) e.mesh = e.mesh === i ? -1 : e.mesh > i ? e.mesh - 1 : e.mesh;
+    for (const e of [...S.project.scenes.flatMap(s => s.entities), ...(S.project.prefabs || []).flatMap(p => p.entities)]) e.mesh = e.mesh === i ? -1 : e.mesh > i ? e.mesh - 1 : e.mesh;
     S.sel = { kind: "scene", idx: -1 };
   }, { assets: true });
 }
@@ -878,6 +880,7 @@ function refreshUI() {
       textureToCanvas(t), t.name, el("span", { class: "tag" }, `${t.w}×${t.h}`)));
   });
   renderSoundList();
+  renderPrefabList();
   renderInspector();
   renderScriptList(); renderCenterTabs();
   if (S.centerTab !== null) updateScriptPane();
@@ -968,7 +971,7 @@ function renderInspector() {
     if (e.behavior === "spinner") ins.append(field("Spin °/frame", numIn(pr.speed ?? 3, v => pr.speed = v)));
     if (e.behavior === "patrol" || e.behavior === "mover") ins.append(field("Offset", vecIn(pr.offset || [0, 0, 0], v => pr.offset = v, 16)), field("Speed", numIn(pr.speed ?? 16, v => pr.speed = v)));
     if (e.behavior === "goal") ins.append(field("Always open", checkIn(pr.alwaysOpen, v => pr.alwaysOpen = v)));
-    ins.append(el("hr"), scriptSection(e, [idx]), parentField(e, idx));
+    ins.append(el("hr"), scriptSection(e, [idx]), parentField(e, idx), prefabSection(e, idx));
     ins.append(el("hr"), field("Custom box", checkIn(!!e.box, v => e.box = v ? { center: [0, 32, 0], half: [32, 32, 32] } : undefined)));
     if (e.box) ins.append(field("Box centre", vecIn(e.box.center, v => e.box.center = v, 8)), field("Box half", vecIn(e.box.half, v => e.box.half = v, 8)));
     else ins.append(el("div", { class: "help" }, "Collision uses the mesh's bounding box (yellow wireframe)."));
@@ -1248,6 +1251,7 @@ function pasteClipboard() {
     const off = [snapV(t[0] - c[0]), 0, snapV(t[2] - c[1])];
     const ents = scene().entities, first = ents.length;
     const hasPlayer = ents.some(e => e.behavior === "player");
+    const oldNames = clip.ents.map(e => e.name);
     for (const e0 of clip.ents) {
       const e = JSON.parse(JSON.stringify(e0));
       if (e.behavior === "player" && hasPlayer) { e.behavior = "static"; e.params = {}; }
@@ -1256,6 +1260,8 @@ function pasteClipboard() {
       if (ents.some(x => x.name === e.name)) e.name = uniqueName(e.name);
       ents.push(e);
     }
+    relinkCopies(oldNames, ents.slice(first));
+    retagCopies(ents.slice(first));
     S.sel = { kind: "entity", idx: first };
     S.multi = new Set(clip.ents.map((_, k) => first + k).slice(1));
   }, { assets: true });
@@ -1275,6 +1281,218 @@ function rotateSelection(deg) {
     }
   });
 }
+// ---------------------------------------------------------------- prefabs --
+// A prefab is a saved group (a root plus its children). Definitions live in
+// project.prefabs with offsets in the root's own frame; instances are plain
+// entities tagged with e.prefab = { name, inst, key } (key = member name in
+// the definition). Each instance keeps its own root position, rotation,
+// parent and names; everything else follows the definition. The exporter
+// never sees prefabs: instances are ordinary entities.
+const prefabList = () => S.project.prefabs || [];
+const prefabByName = n => prefabList().find(p => p.name === n);
+const clone = o => JSON.parse(JSON.stringify(o));
+const newInstId = () => Math.random().toString(36).slice(2, 10);
+const wrap360 = d => ((d % 360) + 360) % 360;
+// Same yaw convention as rotateSelection(): rot[1] += deg turns (dx, dz) this way.
+function yawOff(v, deg) {
+  const a = deg * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+  return [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
+}
+function freshName(base, taken) {
+  if (!taken.has(base)) return base;
+  const b = base.replace(/ \d+$/, "");
+  for (let n = 2; ; n++) if (!taken.has(`${b} ${n}`)) return `${b} ${n}`;
+}
+const instanceMembers = (ents, inst) => ents.flatMap((e, i) => e.prefab?.inst === inst ? [i] : []);
+function instanceRoot(ents, inst) {
+  const m = instanceMembers(ents, inst);
+  if (!m.length) return -1;
+  const pf = prefabByName(ents[m[0]].prefab.name);
+  return m.find(i => pf && ents[i].prefab.key === pf.entities[0].name) ?? m.find(i => parentIdx(ents, i) < 0 || !m.includes(parentIdx(ents, i))) ?? m[0];
+}
+// Root + its children, minus the player and members of other instances.
+function prefabGroup(ents, rootIdx, inst) {
+  return withChildren([rootIdx]).filter(i => ents[i].behavior !== "player" && (!ents[i].prefab || ents[i].prefab.inst === inst || i === rootIdx))
+    .sort((a, b) => (a === rootIdx ? -1 : b === rootIdx ? 1 : a - b));
+}
+function buildDef(ents, idxs, keyOf) {
+  const root = ents[idxs[0]], yaw = root.rot[1];
+  const toKey = new Map(idxs.map(i => [ents[i].name, keyOf(i)]));
+  return idxs.map((i, k) => {
+    const e = clone(ents[i]);
+    delete e.prefab; delete e.locked; delete e.editorHidden;
+    e.name = keyOf(i);
+    e.pos = yawOff(e.pos.map((v, j) => v - root.pos[j]), -yaw).map(Math.round);
+    e.pos[1] = ents[i].pos[1] - (k ? root.pos[1] : 0);  // the root keeps its height
+    e.rot = [e.rot[0], wrap360(e.rot[1] - yaw), e.rot[2]];
+    if (k === 0 || !toKey.has(e.parent)) delete e.parent; else e.parent = toKey.get(e.parent);
+    for (const a of e.actions || []) if (toKey.has(a.target)) a.target = toKey.get(a.target);
+    return e;
+  });
+}
+function uniqueKeys(ents, idxs, keyOf0) {
+  const used = new Set(), keys = new Map();
+  for (const i of idxs) { const k = freshName(keyOf0(i), used); used.add(k); keys.set(i, k); }
+  return i => keys.get(i);
+}
+// Fresh entities for one instance. pos = root position, yaw = root yaw.
+function instantiate(pf, pos, yaw, inst, names) {
+  return pf.entities.map((d, k) => {
+    const e = clone(d);
+    e.prefab = { name: pf.name, inst, key: d.name };
+    e.name = names.get(d.name);
+    if (k === 0) e.pos = pos.slice();
+    else { const o = yawOff(d.pos, yaw); e.pos = [Math.round(pos[0] + o[0]), pos[1] + d.pos[1], Math.round(pos[2] + o[2])]; }
+    e.rot = [d.rot[0], wrap360(d.rot[1] + yaw), d.rot[2]];
+    if (e.parent) e.parent = names.get(e.parent) ?? e.parent;
+    for (const a of e.actions || []) if (names.has(a.target)) a.target = names.get(a.target);
+    return e;
+  });
+}
+// Replace one instance with a fresh copy of its definition, in place.
+function rebuildInstance(ents, inst, pf) {
+  const idxs = instanceMembers(ents, inst);
+  if (!idxs.length) return -1;
+  const root = ents[instanceRoot(ents, inst)];
+  const oldName = new Map(idxs.map(i => [ents[i].prefab.key, ents[i].name]));
+  const taken = new Set(ents.filter(e => e.prefab?.inst !== inst).map(e => e.name)), names = new Map();
+  for (const d of pf.entities) {
+    const n = freshName(oldName.get(d.name) ?? d.name, taken);
+    taken.add(n); names.set(d.name, n);
+  }
+  const fresh = instantiate(pf, root.pos, root.rot[1], inst, names);
+  fresh[0].rot = root.rot.slice();
+  if (root.parent) fresh[0].parent = root.parent; else delete fresh[0].parent;
+  // Outside children of members that no longer exist hang off the root instead.
+  const gone = new Set([...oldName.values()].filter(n => ![...names.values()].includes(n)));
+  for (const e of ents) if (e.prefab?.inst !== inst && gone.has(e.parent)) e.parent = fresh[0].name;
+  const at = Math.min(...idxs);
+  for (const i of idxs.slice().reverse()) ents.splice(i, 1);
+  ents.splice(at, 0, ...fresh);
+  return at;
+}
+function allInstances(name, skip) {
+  const out = [];
+  S.project.scenes.forEach((s, si) => {
+    const seen = new Set();
+    for (const e of s.entities) if (e.prefab?.name === name && e.prefab.inst !== skip && !seen.has(e.prefab.inst)) { seen.add(e.prefab.inst); out.push([si, e.prefab.inst]); }
+  });
+  return out;
+}
+
+function savePrefab(idx) {
+  const ents = scene().entities, root = ents[idx];
+  if (root.behavior === "player") return toast("The player can't be a prefab (there is only one per scene).");
+  let name = prompt("Prefab name:", freshName(root.prefab ? root.name.replace(/ \d+$/, "") : root.name, new Set(prefabList().map(p => p.name))));
+  if (name === null) return;
+  name = name.trim().slice(0, 40);
+  if (!name) return;
+  if (prefabByName(name)) return toast(`A prefab called "${name}" already exists.`);
+  const inst = newInstId(), group = prefabGroup(ents, idx, root.prefab?.inst);
+  const keyOf = uniqueKeys(ents, group, i => ents[i].name);
+  mutate(() => {
+    (S.project.prefabs ||= []).push({ name, entities: buildDef(ents, group, keyOf) });
+    for (const i of group) ents[i].prefab = { name, inst, key: keyOf(i) };
+  });
+  toast(`Saved prefab "${name}" (${group.length} object${group.length === 1 ? "" : "s"}). Place copies from the Assets tab.`, 3500);
+}
+function placePrefab(name) {
+  const pf = prefabByName(name);
+  if (!pf) return;
+  const ents = scene().entities;
+  if (ents.length + pf.entities.length > 256) return toast("Too many objects in this scene (max 256).");
+  mutate(() => {
+    const t = fromEngine(S.cam.target), taken = new Set(ents.map(e => e.name)), names = new Map();
+    for (const d of pf.entities) { const n = freshName(d.name, taken); taken.add(n); names.set(d.name, n); }
+    const fresh = instantiate(pf, [snapV(t[0]), pf.entities[0].pos[1], snapV(t[2])], 0, newInstId(), names);
+    const first = ents.length;
+    ents.push(...fresh);
+    S.sel = { kind: "entity", idx: first }; S.multi.clear();
+  });
+  toast(`Placed "${name}" at the view centre`);
+}
+function applyPrefab(idx) {
+  const ents = scene().entities, tag = ents[idx].prefab, pf = prefabByName(tag.name);
+  if (!pf) return toast(`Prefab "${tag.name}" no longer exists — use Unlink.`);
+  const rootIdx = instanceRoot(ents, tag.inst), group = prefabGroup(ents, rootIdx, tag.inst);
+  const keyOf = uniqueKeys(ents, group, i => ents[i].prefab?.inst === tag.inst ? ents[i].prefab.key : ents[i].name);
+  const others = allInstances(tag.name, tag.inst);
+  mutate(() => {
+    pf.entities = buildDef(ents, group, keyOf);
+    const inGroup = new Set(group);
+    ents.forEach((e, i) => { if (e.prefab?.inst === tag.inst && !inGroup.has(i)) delete e.prefab; });
+    for (const i of group) ents[i].prefab = { name: pf.name, inst: tag.inst, key: keyOf(i) };
+    for (const [si, inst] of others) rebuildInstance(S.project.scenes[si].entities, inst, pf);
+    S.sel = { kind: "entity", idx: instanceRoot(ents, tag.inst) }; S.multi.clear();
+  });
+  toast(`Applied to "${pf.name}"${others.length ? ` and updated ${others.length} other instance${others.length === 1 ? "" : "s"}` : ""}`, 3000);
+}
+function revertPrefab(idx) {
+  const ents = scene().entities, tag = ents[idx].prefab, pf = prefabByName(tag.name);
+  if (!pf) return toast(`Prefab "${tag.name}" no longer exists — use Unlink.`);
+  mutate(() => { const at = rebuildInstance(ents, tag.inst, pf); S.sel = { kind: "entity", idx: at }; S.multi.clear(); });
+  toast(`Reverted to "${pf.name}"`);
+}
+function unlinkPrefab(idx) {
+  const ents = scene().entities, inst = ents[idx].prefab.inst;
+  mutate(() => ents.forEach(e => { if (e.prefab?.inst === inst) delete e.prefab; }));
+  toast("Unlinked: these are plain objects now");
+}
+function deletePrefab(name) {
+  const n = allInstances(name).length;
+  if (!confirm(`Delete prefab "${name}"?${n ? ` Its ${n} instance${n === 1 ? "" : "s"} stay in the scenes as plain objects.` : ""}`)) return;
+  mutate(() => {
+    S.project.prefabs = prefabList().filter(p => p.name !== name);
+    for (const s of S.project.scenes) for (const e of s.entities) if (e.prefab?.name === name) delete e.prefab;
+  });
+}
+// Copied groups point at their own copies (parents and action targets), not the originals.
+function relinkCopies(oldNames, copies) {
+  const map = new Map(oldNames.map((n, k) => [n, copies[k].name]));
+  for (const e of copies) {
+    if (map.has(e.parent)) e.parent = map.get(e.parent);
+    for (const a of e.actions || []) if (map.has(a.target)) a.target = map.get(a.target);
+  }
+}
+// Copies of instance members become new instances (or plain objects if the prefab is unknown).
+function retagCopies(list) {
+  const map = new Map();
+  for (const e of list) {
+    if (!e.prefab) continue;
+    if (!prefabByName(e.prefab.name)) { delete e.prefab; continue; }
+    if (!map.has(e.prefab.inst)) map.set(e.prefab.inst, newInstId());
+    e.prefab = { ...e.prefab, inst: map.get(e.prefab.inst) };
+  }
+}
+function prefabSection(e, idx) {
+  if (!e.prefab) return el("div", {},
+    el("div", { class: "row" }, el("button", { onclick: () => savePrefab(idx), title: "Save this object and its children as a reusable prefab" }, "Save as prefab")));
+  const pf = prefabByName(e.prefab.name), ents = scene().entities;
+  const n = allInstances(e.prefab.name).length;
+  return el("div", { class: "prefabBox" },
+    el("div", { class: "field" }, el("span", {}, "Prefab"), el("b", {}, e.prefab.name + (pf ? "" : " (missing!)"))),
+    el("div", { class: "help" }, pf ? `${n} instance${n === 1 ? "" : "s"}. Apply copies this group's changes into the prefab and every other instance (each keeps its own position, turn and names).`
+      : "The prefab definition is gone. Unlink to keep these as plain objects."),
+    el("div", { class: "row" },
+      pf ? el("button", { onclick: () => applyPrefab(idx), title: "Update the prefab from this instance" }, "Apply") : null,
+      pf ? el("button", { onclick: () => revertPrefab(idx), title: "Throw away this instance's changes" }, "Revert") : null,
+      el("button", { onclick: () => unlinkPrefab(idx), title: "Turn this instance into plain objects" }, "Unlink"),
+      el("button", { onclick: () => { S.sel = { kind: "entity", idx: instanceRoot(ents, e.prefab.inst) }; S.multi = new Set(instanceMembers(ents, e.prefab.inst)); refreshUI(); }, title: "Select every object of this instance" }, "Select all")));
+}
+function renderPrefabList() {
+  const ul = $("#prefabList");
+  if (!ul) return;
+  ul.innerHTML = "";
+  if (!prefabList().length) ul.append(el("li", { class: "empty" }, "Select an object, then Save as prefab in the inspector."));
+  for (const pf of prefabList()) {
+    const n = allInstances(pf.name).length;
+    ul.append(el("li", { title: "Click to place a copy at the view centre", onclick: () => placePrefab(pf.name) },
+      el("span", { class: "pfx" }, "◆"), pf.name,
+      el("span", { class: "tag" }, `${pf.entities.length} obj · ${n} placed`),
+      el("button", { class: "x", title: "Delete prefab", onclick: ev => { ev.stopPropagation(); deletePrefab(pf.name); } }, "×")));
+  }
+}
+
 function toggleFlag(flag) {
   const sel = selEnts();
   if (!sel.length) return;
@@ -1564,6 +1782,7 @@ function renderEntityTree() {
       } }, twist === "open" ? "▾" : twist === "closed" ? "▸" : ""),
       el("span", { class: "dot", style: `background:${color}` }), el("span", { class: "nm" }, e.name),
       e.script ? el("span", { class: "scr", title: "Script: " + e.script }, "📜") : null,
+      e.prefab ? el("span", { class: "pfx", title: "Prefab: " + e.prefab.name }, "◆") : null,
       el("span", { class: "tag" }, e.behavior),
       icon(e.editorHidden, e.editorHidden ? "◌" : "◉", "Hide in editor (H)", "editorHidden"),
       icon(e.locked, e.locked ? "🔒" : "·", "Lock: can't be clicked in the viewport (L)", "locked"));

@@ -118,10 +118,11 @@ export function validateProject(p) {
 // Removes meshes/textures no entity uses, remapping indices. Returns counts.
 export function removeUnusedAssets(p) {
   const used = new Set();
-  for (const s of p.scenes) for (const e of s.entities) if (e.mesh >= 0) used.add(e.mesh);
+  const allEnts = [...p.scenes.flatMap(s => s.entities), ...(p.prefabs || []).flatMap(pf => pf.entities)];
+  for (const e of allEnts) if (e.mesh >= 0) used.add(e.mesh);
   const mMap = [], meshes = [];
   p.meshes.forEach((m, i) => { if (used.has(i)) { mMap[i] = meshes.length; meshes.push(m); } });
-  for (const s of p.scenes) for (const e of s.entities) e.mesh = e.mesh >= 0 ? mMap[e.mesh] ?? -1 : -1;
+  for (const e of allEnts) e.mesh = e.mesh >= 0 ? mMap[e.mesh] ?? -1 : -1;
   const usedT = new Set(meshes.filter(m => m.texture >= 0).map(m => m.texture));
   const tMap = [], textures = [];
   p.textures.forEach((t, i) => { if (usedT.has(i)) { tMap[i] = textures.length; textures.push(t); } });
