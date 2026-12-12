@@ -58,6 +58,7 @@ const S = {
   meshC: [], texC: [], assetsVersion: 0, compiledVersion: -1,
   cam: { target: [0, 0, 0], yaw: 0.6, pitch: 0.55, dist: 1400 },
   game: null, keys: {}, needsRender: true,
+  gizmo: localStorage.getItem("psxforge.gizmo") || "move", gizmoHover: null,
   openScripts: [], centerTab: null, scriptRes: new Map(), scriptVars: new Map(), collapsed: new Set(), consoleCount: 0,
 };
 const renderer = new PS1Renderer($("#view"));
@@ -318,6 +319,16 @@ function drawOverlay(csc) {
       if (p) { octx.fillStyle = "#4f8cff"; octx.font = `${6 * dpr}px monospace`; octx.textAlign = "center"; octx.fillText("PLAYER", p[0], p[1]); }
     }
   });
+  // parent links
+  octx.strokeStyle = "rgba(126,224,160,.55)"; octx.setLineDash([2, 3]); octx.beginPath();
+  const ents = scene().entities;
+  ents.forEach((e, i) => {
+    const pi = parentIdx(ents, i);
+    if (pi < 0 || e.editorHidden || (!isSel(i) && !isSel(pi))) return;
+    line3(toEngine(ents[pi].pos), toEngine(e.pos), 6);
+  });
+  octx.stroke(); octx.setLineDash([]);
+  drawGizmo();
 }
 
 // hud: { texts: [{x, y, s}], fade } in PS1 pixels (8x8 debug font)
@@ -334,6 +345,166 @@ function drawHUD(hud) {
   octx.globalAlpha = 1;
 }
 
+// ----------------------------------------------------------------- gizmos --
+// Move / rotate / scale handles on the primary selected entity. Drawn on the
+// overlay in engine space; hit-tested in internal (320x240) pixels.
+const AX_COL = ["#ff5a5a", "#6fdc6f", "#5a8dff"];
+const AX_DIR = [[1, 0, 0], [0, -1, 0], [0, 0, -1]];          // editor X / Y / Z in engine space
+const RING0 = [[0, 1, 0], [1, 0, 0], [1, 0, 0]];             // a start vector perpendicular to each axis
+const vadd = (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+// The engine-space effect of adding `deg` to rot[axis] (editor degrees)
+function rotE(axis, v, deg) {
+  const a = deg * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+  if (axis === 0) return [v[0], v[1] * c - v[2] * s, v[1] * s + v[2] * c];
+  if (axis === 1) return [v[0] * c - v[2] * s, v[1], v[0] * s + v[2] * c];
+  return [v[0] * c + v[1] * s, -v[0] * s + v[1] * c, v[2]];
+}
+function ipt(p) { const q = projectPt(p); if (!q) return null; const k = overlay.width / W; return [q[0] / k, q[1] / k]; }
+function segDist(x, y, a, b) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+  const t = l2 ? Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / l2)) : 0;
+  return Math.hypot(x - a[0] - dx * t, y - a[1] - dy * t);
+}
+function gizmoFrame() {
+  if (S.game || S.sel.kind !== "entity" || S.centerTab !== null) return null;
+  const e = scene().entities[S.sel.idx];
+  if (!e || e.locked) return null;
+  const o = toEngine(e.pos), c = renderer.toCam(o);
+  if (c[2] < NEAR_Z * 3) return null;
+  return { e, o, L: c[2] * 36 / GEOM_SCREEN };   // about 36 PS1 pixels long on screen
+}
+function ringPts(g, a, step = 10) {
+  const out = [];
+  for (let d = 0; d <= 360; d += step) out.push([d, vadd(g.o, rotE(a, RING0[a], d), g.L)]);
+  return out;
+}
+function gizmoHit(sx, sy) {
+  const g = gizmoFrame();
+  if (!g) return null;
+  const o2 = ipt(g.o);
+  if (!o2) return null;
+  let best = null, bd = 5;
+  for (let a = 0; a < 3; a++) {
+    if (S.gizmo === "rotate") {
+      const pts = ringPts(g, a);
+      for (let k = 1; k < pts.length; k++) {
+        const p1 = ipt(pts[k - 1][1]), p2 = ipt(pts[k][1]);
+        if (!p1 || !p2) continue;
+        const d = segDist(sx, sy, p1, p2);
+        if (d < bd) { bd = d; best = { axis: a, deg0: pts[k - 1][0] + 5 }; }
+      }
+    } else {
+      const t2 = ipt(vadd(g.o, AX_DIR[a], g.L * 1.15));
+      if (!t2) continue;
+      const d = segDist(sx, sy, o2, t2);
+      if (d < bd) { bd = d; best = { axis: a }; }
+    }
+  }
+  return best;
+}
+function startGizmoDrag(hit, sx, sy) {
+  const g = gizmoFrame(), o2 = ipt(g.o);
+  const sel = selEnts(), group = S.gizmo === "rotate" && hit.axis === 1 || S.gizmo === "move" ? withChildren(sel) : sel;
+  const d = { mode: "gizmo", kind: S.gizmo, axis: hit.axis, sx, sy, moved: false, snap0: snapshot(), L: g.L,
+    starts: group.map(i => { const e = scene().entities[i]; return [i, e.pos.slice(), (e.rot || [0, 0, 0]).slice(), e.scale ?? 1]; }),
+    pivot: g.e.pos.slice() };
+  if (S.gizmo === "rotate") {
+    const p0 = vadd(g.o, rotE(hit.axis, RING0[hit.axis], hit.deg0), g.L), p1 = vadd(g.o, rotE(hit.axis, RING0[hit.axis], hit.deg0 + 1), g.L);
+    const a = ipt(p0), b = ipt(p1);
+    d.tan = a && b ? [b[0] - a[0], b[1] - a[1]] : [1, 0];      // screen pixels per degree
+  } else {
+    const t2 = ipt(vadd(g.o, AX_DIR[hit.axis], g.L));
+    d.dir = [t2[0] - o2[0], t2[1] - o2[1]];                   // screen pixels per L world units
+  }
+  drag = d;
+}
+function gizmoDragMove(ev) {
+  const [sx, sy] = mouseToInternal(ev), d = drag;
+  const mx = sx - d.sx, my = sy - d.sy;
+  if (!d.moved && Math.hypot(mx, my) < 1) return;
+  d.moved = true;
+  const ents = scene().entities;
+  if (d.kind === "move" || d.kind === "scale") {
+    const l2 = d.dir[0] * d.dir[0] + d.dir[1] * d.dir[1] || 1;
+    const amount = (mx * d.dir[0] + my * d.dir[1]) / l2 * d.L;        // world units along the axis
+    if (d.kind === "move") {
+      const a = d.axis, start = d.pivot[a];
+      const delta = snapV(start + amount) - start;
+      for (const [i, pos] of d.starts) { const p = pos.slice(); p[a] += delta; ents[i].pos = p; }
+    } else {
+      const f = Math.max(0.05, 1 + amount / d.L);
+      for (const [i, , , sc] of d.starts) {
+        let v = Math.max(0.05, Math.min(7.9, sc * f));
+        if (!ev.shiftKey) v = Math.round(v * 20) / 20;
+        ents[i].scale = Math.round(v * 1000) / 1000;
+      }
+    }
+  } else {
+    const t2 = d.tan[0] * d.tan[0] + d.tan[1] * d.tan[1] || 1;
+    let deg = (mx * d.tan[0] + my * d.tan[1]) / t2;
+    deg = ev.shiftKey ? Math.round(deg) : Math.round(deg / 15) * 15;
+    const a = d.axis, rr = deg * Math.PI / 180, cs = Math.cos(rr), sn = Math.sin(rr);
+    for (const [i, pos, rot] of d.starts) {
+      const r = rot.slice();
+      r[a] = (((r[a] + deg) % 360) + 360) % 360;
+      ents[i].rot = r;
+      if (a === 1) {      // yaw turns the whole group around the pivot (as R does)
+        const dx = pos[0] - d.pivot[0], dz = pos[2] - d.pivot[2];
+        ents[i].pos = [Math.round(d.pivot[0] + dx * cs + dz * sn), pos[1], Math.round(d.pivot[2] - dx * sn + dz * cs)];
+      }
+    }
+    d.deg = deg;
+  }
+  S.needsRender = true;
+  renderInspector();
+}
+function drawGizmo() {
+  const g = gizmoFrame();
+  if (!g) return;
+  const k = overlay.width / W, o2 = projectPt(g.o);
+  if (!o2) return;
+  const act = drag && drag.mode === "gizmo" ? drag.axis : -1, hov = S.gizmoHover ? S.gizmoHover.axis : -1;
+  octx.save();
+  octx.lineWidth = 1.6 * k;
+  for (let a = 0; a < 3; a++) {
+    const col = a === act || (act < 0 && a === hov) ? "#ffe066" : AX_COL[a];
+    octx.strokeStyle = col; octx.fillStyle = col;
+    if (S.gizmo === "rotate") {
+      octx.beginPath();
+      let first = true;
+      for (const [, p] of ringPts(g, a, 6)) { const q = projectPt(p); if (!q) { first = true; continue; } first ? octx.moveTo(q[0], q[1]) : octx.lineTo(q[0], q[1]); first = false; }
+      octx.stroke();
+    } else {
+      const t = projectPt(vadd(g.o, AX_DIR[a], g.L));
+      if (!t) continue;
+      octx.beginPath(); octx.moveTo(o2[0], o2[1]); octx.lineTo(t[0], t[1]); octx.stroke();
+      const dx = t[0] - o2[0], dy = t[1] - o2[1], l = Math.hypot(dx, dy) || 1, ux = dx / l, uy = dy / l, s = 4 * k;
+      octx.beginPath();
+      if (S.gizmo === "move") {
+        octx.moveTo(t[0] + ux * s * 1.6, t[1] + uy * s * 1.6);
+        octx.lineTo(t[0] - uy * s * 0.8, t[1] + ux * s * 0.8);
+        octx.lineTo(t[0] + uy * s * 0.8, t[1] - ux * s * 0.8);
+      } else octx.rect(t[0] - s * 0.7, t[1] - s * 0.7, s * 1.4, s * 1.4);
+      octx.fill();
+    }
+  }
+  octx.fillStyle = "#fff"; octx.beginPath(); octx.arc(o2[0], o2[1], 1.6 * k, 0, Math.PI * 2); octx.fill();
+  if (drag && drag.mode === "gizmo" && drag.moved) {
+    const e = g.e, txt = drag.kind === "rotate" ? `${"XYZ"[drag.axis]} ${Math.round((e.rot || [0, 0, 0])[drag.axis])}° (${drag.deg >= 0 ? "+" : ""}${drag.deg}°)`
+      : drag.kind === "scale" ? `scale ${e.scale}` : `${"XYZ"[drag.axis]} ${Math.round(e.pos[drag.axis])}`;
+    octx.font = `${6 * k}px monospace`; octx.textAlign = "left"; octx.fillStyle = "#ffe066";
+    octx.fillText(txt, o2[0] + 8 * k, o2[1] - 8 * k);
+  }
+  octx.restore();
+}
+// for automated UI tests
+window.__psxforgeDebug = { S, gizmoFrame, ipt, AX_DIR, RING0, vadd, rotE };
+function setGizmo(mode) {
+  S.gizmo = mode; localStorage.setItem("psxforge.gizmo", mode);
+  $$("#gizmoBar button").forEach(b => b.classList.toggle("on", b.dataset.g === mode));
+  S.needsRender = true;
+}
+
 // ------------------------------------------------------------------- input --
 let drag = null;
 $("#viewportWrap").addEventListener("contextmenu", e => e.preventDefault());
@@ -343,6 +514,8 @@ $("#viewportWrap").addEventListener("mousedown", ev => {
   if (ev.button === 2 || (ev.button === 0 && ev.altKey)) drag = { mode: "orbit", x: ev.clientX, y: ev.clientY };
   else if (ev.button === 1) { drag = { mode: "pan", x: ev.clientX, y: ev.clientY }; ev.preventDefault(); }
   else if (ev.button === 0) {
+    const gh = !ev.ctrlKey && !ev.metaKey && !ev.shiftKey ? gizmoHit(sx, sy) : null;
+    if (gh) { startGizmoDrag(gh, sx, sy); S.needsRender = true; return; }
     let hit = renderer.pick(sx, sy);
     if (hit < 0) hit = pickBoxes(sx, sy);
     if (hit >= 0 && scene().entities[hit]?.locked) hit = -1;
@@ -358,7 +531,14 @@ $("#viewportWrap").addEventListener("mousedown", ev => {
   }
 });
 window.addEventListener("mousemove", ev => {
-  if (!drag) return;
+  if (drag && drag.mode === "gizmo") return gizmoDragMove(ev);
+  if (!drag) {
+    if (S.game || !S.project || !$("#viewportWrap").contains(ev.target)) return;
+    const [sx, sy] = mouseToInternal(ev), h = gizmoHit(sx, sy);
+    if ((h && h.axis) !== (S.gizmoHover && S.gizmoHover.axis)) { S.gizmoHover = h; S.needsRender = true; }
+    $("#viewportWrap").style.cursor = h ? "pointer" : "";
+    return;
+  }
   const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
   if (drag.mode === "orbit") {
     S.cam.yaw += dx * 0.008; S.cam.pitch = Math.max(-1.2, Math.min(1.45, S.cam.pitch + dy * 0.008));
@@ -391,9 +571,10 @@ window.addEventListener("mousemove", ev => {
   S.needsRender = true;
 });
 window.addEventListener("mouseup", () => {
-  if (drag && drag.mode === "move" && drag.moved) {
-    S.undo.push(drag.snap0); S.redo.length = 0; S.dirty = true; updateTitle();
+  if (drag && (drag.mode === "move" || drag.mode === "gizmo") && drag.moved) {
+    S.undo.push(drag.snap0); S.redo.length = 0; S.dirty = true; updateTitle(); scheduleAutosave();
   }
+  if (drag && drag.mode === "gizmo") S.needsRender = true;
   drag = null;
 });
 $("#viewportWrap").addEventListener("wheel", ev => {
@@ -450,6 +631,9 @@ window.addEventListener("keydown", ev => {
   else if (ev.key === "Delete" || ev.key === "Backspace") deleteSelected();
   else if (ev.key === "Escape") select("scene", -1);
   else if (key === "f") focusSelected();
+  else if (key === "w") setGizmo("move");
+  else if (key === "e") setGizmo("rotate");
+  else if (key === "t") setGizmo("scale");
   else if (key === "p") ev.shiftKey ? playFromHere() : startPlay();
   else if (key === "r") rotateSelection(ev.shiftKey ? -90 : 90);
   else if (key === "h") ev.altKey ? unhideAll() : toggleFlag("editorHidden");
@@ -523,7 +707,7 @@ async function startPlay(fromTitle = false, spawn = null) {
   }
   S.keys = {};
   renderer.accurate = true;
-  $("#playBanner").hidden = false;
+  $("#playBanner").hidden = false; $("#gizmoBar").hidden = true;
   $("#btnPlay").textContent = "■ Stop";
   document.activeElement.blur();
   S.lastT = performance.now(); S.acc = 0;
@@ -531,7 +715,7 @@ async function startPlay(fromTitle = false, spawn = null) {
 function stopPlay() {
   S.game = null;
   if (S.audio) { S.audio.stop(); S.audio = null; }
-  $("#playBanner").hidden = true;
+  $("#playBanner").hidden = true; $("#gizmoBar").hidden = false;
   $("#btnPlay").textContent = "▶ Play";
   S.needsRender = true;
 }
@@ -1164,6 +1348,7 @@ function showHelp() {
   const rows = [
     ["Click / Ctrl-click", "Select / add or remove (viewport and list)"], ["Shift-click (list)", "Select a range"], ["Ctrl+A, Esc", "Select all, deselect"],
     ["Drag", "Move selection on the ground plane"], ["Shift+drag", "Move up/down"],
+    ["W / E / T", "Handles: move along an axis / rotate (Shift = 1° steps) / scale"],
     ["Arrows, PgUp/PgDn", "Nudge by snap size (Shift = ×4)"], ["R / Shift+R", "Rotate 90° / −90°"],
     ["End", "Drop onto the surface below"], ["Ctrl+D", "Duplicate"], ["Ctrl+C / X / V", "Copy / cut / paste (works across projects)"],
     ["Del", "Delete"], ["H / Alt+H", "Hide selection in the editor / show all"], ["L", "Lock (unclickable)"],
@@ -1717,6 +1902,8 @@ function wire() {
     S.project.scenes.push(s); S.scene = S.project.scenes.length - 1; S.sel = { kind: "scene", idx: -1 };
   }, { assets: true });
   $("#accurate").onchange = () => S.needsRender = true;
+  $$("#gizmoBar button").forEach(b => b.onclick = () => setGizmo(b.dataset.g));
+  setGizmo(S.gizmo);
 
   const ab = $("#addButtons");
   for (const label of Object.keys(ADD)) ab.append(el("button", { onclick: () => addEntity(label) }, label));
