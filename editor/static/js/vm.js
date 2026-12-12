@@ -244,6 +244,7 @@ function fail(g, ent, s, why, pc) {
 
 // engine.c script_call()
 export function scriptCall(g, ent, cb, arg) {
+  if (g.scriptsOff) return 0;   // the title screen's backdrop runs no scripts
   const d = g.scene.ents[ent];
   if (d.script < 0 || d.script >= g.scripts.length || g.ents[ent].noscript) return 0;
   const s = g.scripts[d.script];

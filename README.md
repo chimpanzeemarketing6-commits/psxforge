@@ -248,6 +248,15 @@ tools/hostsim/build.sh <sdk> builds/sd /tmp/sd_host        # optional 4th arg: a
 node tools/hostsim/parity.mjs projects/scripting_demo/project.json /tmp/sd_host 3000 1
 ```
 
+hostsim replaces the GTE and GPU with C code, so it can't catch problems in how the engine talks to the real hardware. For those, `tools/emutest/` boots a built disc in [PCSX-Redux](https://github.com/grumpycoders/pcsx-redux) with no window, presses buttons on a schedule and saves snapshots of video memory as PNG. With `--memcard` it keeps a memory card between runs, so a second run can test CONTINUE:
+
+```bash
+tools/emutest/build_redux_linux.sh ~/redux      # builds the emulator and its open-source BIOS (Debian/Ubuntu)
+xvfb-run -a python3 tools/emutest/emutest.py --redux ~/redux/pcsx-redux/pcsx-redux \
+    --bios ~/redux/pcsx-redux/src/mips/openbios/openbios.bin --cue builds/demo/build/demo.cue \
+    --out shots --plan "800:down:START 810:up:START 1000:vram:play 1010:quit"
+```
+
 ## Project layout
 
 ```
@@ -269,6 +278,7 @@ editor/static/          the GUI (no build step, no dependencies)
 exporter/psxscript.py   PSXScript compiler (source → bytecode), also served to the editor
 exporter/export.py      project.json → scene_data.c (incl. SPU ADPCM-encoded sounds), CMakeLists.txt, iso.xml, system.cnf
 tools/hostsim/          runs engine.c on a PC for parity tests against Play mode
+tools/emutest/          boots a built disc in PCSX-Redux and saves screenshots
 runtime/engine.c/.h     the PS1 engine: GTE transform, lighting and fog, GPU ordering tables, SPU audio, pad input,
                         physics, behaviours, trigger actions, script VM, scene tree, HUD, pause menu, game states
 projects/<name>/        saved projects (project.json)

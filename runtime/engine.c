@@ -20,6 +20,12 @@
 #include <psxspu.h>
 #include <psxcd.h>
 #include <inline_c.h>
+
+/* PSn00bSDK's GTE load macros read memory through a pointer but don't tell
+   the compiler so (no "memory" clobber). At -O2 GCC may then drop or delay
+   the stores that fill a local MATRIX/SVECTOR before the GTE reads it. A
+   compiler barrier before each load makes those stores happen first. */
+#define GTE_BARRIER() __asm__ volatile ("" ::: "memory")
 #include <hwregs_c.h>
 #include "engine.h"
 
@@ -133,6 +139,7 @@ static int  hud_box_y0, hud_box_y1;   /* dark box behind messages, 0 = none */
 static int32_t  script_vars[MAX_SCRIPT_VARS];
 static uint32_t rng_state = 12345;
 static int32_t script_call(int ent, int cb, int32_t arg);
+static uint8_t scripts_off;
 
 /* ---- Small helpers ------------------------------------------------------ */
 
@@ -506,15 +513,15 @@ static void draw_mesh(const PFMesh *m, EntState *e, int16_t scale, int yaw_last)
 		RotMatrix(&rot, &omtx);
 	TransMatrix(&omtx, &pos);
 	MulMatrix0(&light_mtx, &omtx, &lmtx);
-	gte_SetLightMatrix(&lmtx);
+	GTE_BARRIER(); gte_SetLightMatrix(&lmtx);
 
 	if (scale != ONE) {
 		VECTOR s = { scale, scale, scale };
 		ScaleMatrix(&omtx, &s);
 	}
 	CompMatrixLV(&view, &omtx, &omtx);
-	gte_SetRotMatrix(&omtx);
-	gte_SetTransMatrix(&omtx);
+	GTE_BARRIER(); gte_SetRotMatrix(&omtx);
+	GTE_BARRIER(); gte_SetTransMatrix(&omtx);
 
 	uint32_t *ot = db[db_active].ot;
 	for (int i = 0; i < m->nfaces; i++) {
@@ -523,7 +530,7 @@ static void draw_mesh(const PFMesh *m, EntState *e, int16_t scale, int yaw_last)
 
 		if (nextpri >= pkt_end) return;
 
-		gte_ldv3(&m->verts[f->v[0]], &m->verts[f->v[1]], &m->verts[f->v[2]]);
+		GTE_BARRIER(); gte_ldv3(&m->verts[f->v[0]], &m->verts[f->v[1]], &m->verts[f->v[2]]);
 		gte_rtpt();
 		gte_nclip();
 		gte_stopz(&nclip);
@@ -551,8 +558,8 @@ static void draw_mesh(const PFMesh *m, EntState *e, int16_t scale, int yaw_last)
 			setRGB0(p, f->r, f->g, f->b);
 			if (!(f->flags & FACE_UNLIT)) {
 				SVECTOR n = { f->nx, f->ny, f->nz };
-				gte_ldrgb(&p->r0);
-				gte_ldv0(&n);
+				GTE_BARRIER(); gte_ldrgb(&p->r0);
+				GTE_BARRIER(); gte_ldv0(&n);
 				gte_nccs();
 				gte_strgb(&p->r0);
 			}
@@ -572,8 +579,8 @@ static void draw_mesh(const PFMesh *m, EntState *e, int16_t scale, int yaw_last)
 			setRGB0(p, f->r, f->g, f->b);
 			if (!(f->flags & FACE_UNLIT)) {
 				SVECTOR n = { f->nx, f->ny, f->nz };
-				gte_ldrgb(&p->r0);
-				gte_ldv0(&n);
+				GTE_BARRIER(); gte_ldrgb(&p->r0);
+				GTE_BARRIER(); gte_ldv0(&n);
 				gte_nccs();
 				gte_strgb(&p->r0);
 			}
@@ -684,8 +691,8 @@ static void draw_shadow(int i) {
 	int r = imax(d->hx, d->hz) * (1200 - h) / 1200 + 2;
 	int gy = top - 1;
 
-	gte_SetRotMatrix(&view);
-	gte_SetTransMatrix(&view);
+	GTE_BARRIER(); gte_SetRotMatrix(&view);
+	GTE_BARRIER(); gte_SetTransMatrix(&view);
 	SVECTOR c = { cx, gy, cz };
 	SVECTOR pt[8];
 	for (int k = 0; k < 8; k++) {
@@ -700,7 +707,7 @@ static void draw_shadow(int i) {
 	for (int k = 0; k < 8; k++) {
 		if (nextpri >= pkt_end) return;
 		int z0, z1, z2, otz;
-		gte_ldv3(&c, &pt[k], &pt[(k + 1) & 7]);
+		GTE_BARRIER(); gte_ldv3(&c, &pt[k], &pt[(k + 1) & 7]);
 		gte_rtpt();
 		gte_stsz3(&z0, &z1, &z2);
 		if (z0 < NEAR_Z || z1 < NEAR_Z || z2 < NEAR_Z) return;
@@ -867,7 +874,7 @@ static void scene_load(int idx) {
 	gte_SetBackColor(scene->ambient[0], scene->ambient[1], scene->ambient[2]);
 	{
 		MATRIX cm = { { { ONE, 0, 0 }, { ONE, 0, 0 }, { ONE, 0, 0 } }, { 0, 0, 0 } };
-		gte_SetColorMatrix(&cm);
+		GTE_BARRIER(); gte_SetColorMatrix(&cm);
 	}
 	play_music(scene->music);
 	if (scene->nvars) memcpy(script_vars, scene->var_init, imin(scene->nvars, MAX_SCRIPT_VARS) * 4);
@@ -1239,6 +1246,7 @@ static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 
 /* Calls callback `cb` of entity `ent`'s script. Returns its result. */
 __attribute__((noinline)) static int32_t script_call(int ent, int cb, int32_t arg) {
+	if (scripts_off) return 0;     /* the title screen's backdrop runs no scripts */
 	const PFEntityDef *d = &scene->ents[ent];
 	if (d->script < 0 || d->script >= pf_game.nscripts || ents[ent].noscript) return 0;
 	const PFScript *s = &pf_game.scripts[d->script];
@@ -1646,6 +1654,7 @@ static void start_game(void) {
 	lives = pf_game.lives ? pf_game.lives : 3;
 	coins = score = 0;
 	memset(globals, 0, sizeof globals);
+	scripts_off = 0;
 	scene_load(0);
 	snap_camera();
 	state = ST_PLAY;
@@ -1653,6 +1662,7 @@ static void start_game(void) {
 
 static void continue_game(void) {
 	apply_save();
+	scripts_off = 0;
 	scene_load(save_rec[1]);
 	snap_camera();
 	state = ST_PLAY;
@@ -1661,6 +1671,7 @@ static void continue_game(void) {
 static void go_title(void) {
 	card_read_save();
 	title_sel = save_ok;
+	scripts_off = 1;
 	scene_load(0);
 	snap_camera();
 	play_music(pf_game.title_music);

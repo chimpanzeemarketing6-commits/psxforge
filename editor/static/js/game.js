@@ -560,12 +560,14 @@ export class Game {
     this.lives = this.project.lives || 3;
     this.coins = this.score = 0;
     this.globals.fill(0);
+    this.scriptsOff = false;
     this.load(0); this.snapCamera();
     this.state = ST.PLAY;
   }
 
   continueGame() {
     this.applySave();
+    this.scriptsOff = false;
     this.load(this.saveRec[1]); this.snapCamera();
     this.state = ST.PLAY;
   }
@@ -573,6 +575,7 @@ export class Game {
   goTitle() {
     this.readSave();
     this.titleSel = this.saveOk ? 1 : 0;
+    this.scriptsOff = true;
     this.load(0); this.snapCamera();
     this.playMusic(this.titleMusic);
     this.state = ST.TITLE;
