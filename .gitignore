@@ -3,3 +3,8 @@ __pycache__/
 *.pyc
 projects/zz_*/
 psxforge.config.json
+# desktop app: PyInstaller output and per-user app data when run from source
+/build/
+dist/PSXForge*
+.webview/
+psxforge.log

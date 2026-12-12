@@ -1633,7 +1633,47 @@ async function saveAs() {
   localStorage.removeItem("psxforge.autosave." + old);
   await refreshProjectList();
 }
+// Desktop app (psxforge.py): native Save dialogs and file manager via pywebview.
+const desktop = () => window.pywebview && window.pywebview.api;
+function initDesktop() {
+  if (!desktop()) return;
+  document.body.classList.add("desktop");
+  $("#btnFolder").hidden = false;
+  $("#btnAppSettings").hidden = false;
+  $("#btnDownload").title = "Save a copy of the project file (backup / share)";
+}
+// App settings (desktop app only): PS1 SDK, compiler and emulator, picked with native dialogs.
+async function showAppSettings(st) {
+  st = st || await desktop().get_settings();
+  const dot = (ok, yes, no) => el("span", { class: ok ? "ok" : "bad" }, ok ? "● " + yes : "● " + no);
+  const apply = async p => { showAppSettings(await p); checkSDK(); };
+  const row = (label, value, status, buttons) => el("div", { class: "setrow" },
+    el("div", { class: "setlbl" }, label), el("div", { class: "setval", title: value || "" }, value ? el("bdi", { dir: "ltr" }, value) : value === null ? "" : el("i", {}, "auto-detect")),
+    el("div", { class: "setbtns" }, ...buttons), el("div", { class: "setstat" }, status));
+  showModal(el("h3", {}, "App settings"),
+    el("p", { class: "help" }, "Editing, Play and Export C work without any of these. Building a PS1 disc needs PSn00bSDK, its MIPS compiler and CMake."),
+    row("PSn00bSDK folder", st.sdk_path, dot(!!st.sdk, "found", "not found"), [
+      el("button", { onclick: () => apply(desktop().choose_folder("sdk")) }, "Browse…"),
+      st.sdk_path ? el("button", { onclick: () => apply(desktop().clear_setting("sdk")) }, "Auto") : null]),
+    row("MIPS compiler folder", st.toolchain, dot(st.compiler, st.target + "-gcc found", st.target + "-gcc not found"), [
+      el("button", { onclick: () => apply(desktop().choose_folder("toolchain")) }, "Browse…"),
+      st.toolchain ? el("button", { onclick: () => apply(desktop().clear_setting("toolchain")) }, "Auto") : null]),
+    row("CMake", null, dot(st.cmake, "found", "not found — install from cmake.org"), []),
+    row("Emulator", st.emulator_cmd, dot(!!st.emulator, st.emulator || "", "none — Build & Run hidden"), [
+      el("button", { onclick: () => apply(desktop().choose_emulator()) }, "Browse…"),
+      st.emulator_cmd ? el("button", { onclick: () => apply(desktop().clear_setting("emulator")) }, "Clear") : null]),
+    row("Projects", st.projects, "", [el("button", { onclick: () => desktop().open_folder("projects") }, "Open")]),
+    el("p", { class: "help" }, "Pick the folder you installed PSn00bSDK into (it contains lib/libpsn00b). If the compiler isn't on your PATH, pick the folder that contains mipsel-none-elf-gcc. For the emulator, pick DuckStation or PCSX-Redux."));
+}
+async function desktopSave(promise) {
+  try {
+    const r = await promise;
+    if (r && r.ok) toast("Saved " + r.path, 3500);
+    else if (r && r.error) toast("Error: " + r.error, 4000);
+  } catch (e) { toast("Error: " + e.message, 4000); }
+}
 function downloadProject() {
+  if (desktop()) return desktopSave(desktop().save_text(`${S.name}.psxforge.json`, JSON.stringify(S.project, null, 1)));
   const blob = new Blob([JSON.stringify(S.project, null, 1)], { type: "application/json" });
   const a = el("a", { href: URL.createObjectURL(blob), download: `${S.name}.psxforge.json` });
   document.body.append(a); a.click(); a.remove();
@@ -1672,8 +1712,11 @@ async function runBuild(kind, run = false) {
         const d = $("#downloads");
         d.innerHTML = "";
         if (j.ok) {
-          for (const f of j.files) d.append(el("a", { href: `/api/download/${encodeURIComponent(S.name)}/${encodeURIComponent(f)}` }, f));
-          d.append(el("a", { href: `/api/download/${encodeURIComponent(S.name)}/source.zip` }, "source.zip"));
+          const link = f => el("a", { href: `/api/download/${encodeURIComponent(S.name)}/${encodeURIComponent(f)}`,
+            onclick: ev => { if (desktop()) { ev.preventDefault(); desktopSave(desktop().save_build_file(S.name, f)); } } }, f);
+          for (const f of j.files) d.append(link(f));
+          d.append(link("source.zip"));
+          if (desktop()) d.append(el("button", { title: "Show the build output in the file manager", onclick: () => desktop().open_folder("build", S.name) }, "📂 Folder"));
           if (kind === "build" && S.emulator) d.append(el("button", { onclick: () => runEmulator() }, "▶ Run in emulator"));
           if (run) runEmulator();
           else toast(kind === "build" ? "Build finished — download the .bin/.cue or .exe" : "Exported");
@@ -1693,9 +1736,11 @@ async function checkSDK() {
     S.emulator = s.emulator;
     $("#btnBuildRun").hidden = !(s.sdk && s.emulator);
     $("#btnBuildRun").title = s.emulator ? `Build, then open the disc in ${s.emulator}` : "";
-    $("#sdkStatus").innerHTML = s.sdk
-      ? `<span class="ok">●</span> PSn00bSDK ready (${s.target})`
-      : `<span class="bad">●</span> PSn00bSDK not found — Build disabled, Export works`;
+    const missing = [!s.compiler && `${s.target}-gcc`, s.cmake === false && "CMake"].filter(Boolean);
+    $("#sdkStatus").innerHTML = !s.sdk
+      ? `<span class="bad">●</span> PSn00bSDK not found — Build disabled, Export works`
+      : missing.length ? `<span class="warn">●</span> PSn00bSDK found, but ${missing.join(" and ")} not found`
+      : `<span class="ok">●</span> PSn00bSDK ready (${s.target})`;
     $("#btnBuild").disabled = !s.sdk;
   } catch { $("#sdkStatus").textContent = "server offline"; }
 }
@@ -2077,6 +2122,9 @@ function wire() {
   $("#btnBuildRun").onclick = () => runBuild("build", true);
   $("#btnSaveAs").onclick = saveAs;
   $("#btnDownload").onclick = downloadProject;
+  $("#btnFolder").onclick = () => desktop() && desktop().open_folder("projects");
+  $("#btnAppSettings").onclick = () => desktop() && showAppSettings();
+  if (desktop()) initDesktop(); else window.addEventListener("pywebviewready", initDesktop);
   $("#importFile").onchange = ev => { const f = ev.target.files[0]; ev.target.value = ""; if (f) importProject(f); };
   $("#btnHelp").onclick = showHelp;
   $("#modal").onclick = ev => { if (ev.target.id === "modal") closeModal(); };

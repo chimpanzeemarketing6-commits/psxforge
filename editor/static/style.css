@@ -29,7 +29,7 @@ input[type=color] { width: 42px; height: 24px; border: 1px solid var(--line); ba
 .sq { width: 10px; height: 10px; display: inline-block; }
 .s1 { background: #3fb98f; transform: rotate(45deg); } .s2 { background: #e05a5a; border-radius: 50%; }
 .s3 { background: #5a8de0; } .s4 { background: #d07ad6; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
-.status { margin-left: auto; color: var(--dim); font-size: 12px; }
+.status { margin-left: auto; color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .status .ok { color: var(--green); } .status .bad { color: var(--accent2); }
 
 main { display: flex; height: calc(100% - 44px); }
@@ -207,3 +207,10 @@ button.wide { width: 100%; }
 .list li.empty { color: var(--dim); cursor: default; font-size: 11px; }
 .list li.empty:hover { background: none; }
 .prefabBox { border-left: 2px solid #6fb7ff; padding-left: 6px; margin-top: 6px; }
+/* desktop app settings */
+.setrow { display: grid; grid-template-columns: 150px 1fr auto; gap: 4px 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.setlbl { font-weight: 600; }
+.setval { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); font-family: monospace; font-size: 11px; direction: rtl; text-align: left; }
+.setbtns { display: flex; gap: 4px; }
+.setstat { grid-column: 2 / 4; font-size: 11px; }
+.setstat .ok { color: var(--green); } .setstat .bad { color: var(--red); } .status .warn { color: #e0b05a; }

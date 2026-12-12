@@ -1,0 +1,4 @@
+# Desktop app (psxforge.py) and packaging (app/psxforge.spec)
+pywebview>=6.0,<7
+pyinstaller>=6.10
+pillow>=10

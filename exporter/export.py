@@ -27,7 +27,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import psxscript  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUNTIME = os.path.join(HERE, "..", "runtime")
+# PSXFORGE_ROOT: where runtime/ and editor/static/ are (the desktop app sets it)
+ROOT = os.environ.get("PSXFORGE_ROOT") or os.path.join(HERE, "..")
+RUNTIME = os.path.join(ROOT, "runtime")
 
 BEHAVIORS = ["static", "player", "spinner", "collect", "patrol", "goal", "mover", "hazard",
              "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin"]
@@ -152,7 +154,7 @@ def export_texture(t, idx):
 # imported as 16-bit PCM (kind "pcm"). editor/static/js/audio.js contains the
 # same synthesizer for previews; keep the two in sync.
 
-DEFAULT_SOUNDS_PATH = os.path.join(HERE, "..", "editor", "static", "default_sounds.json")
+DEFAULT_SOUNDS_PATH = os.path.join(ROOT, "editor", "static", "default_sounds.json")
 SYNTH_RATE = 11025
 NOTE_INDEX = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 
@@ -887,7 +889,7 @@ def find_sdk(explicit=None):
     if os.environ.get("PSN00BSDK_LIBS"):
         cands.append(os.environ["PSN00BSDK_LIBS"])
     for base in ("/usr/local", "/opt/psn00bsdk", os.path.expanduser("~/psn00bsdk"),
-                 "C:\\Program Files\\PSn00bSDK", os.path.join(HERE, "..", "sdk")):
+                 "C:\\Program Files\\PSn00bSDK", os.path.join(ROOT, "sdk")):
         cands.append(os.path.join(base, "lib", "libpsn00b"))
     for c in cands:
         if c and os.path.isfile(os.path.join(c, "cmake", "sdk.cmake")):
@@ -915,7 +917,7 @@ def patch_ldscript(libs, out_dir, target, log):
     log("Using patched linker script for " + target)
 
 
-def build(out_dir, sdk=None, target=None, log=print):
+def build(out_dir, sdk=None, target=None, log=print, path=None):
     libs = find_sdk(sdk)
     if not libs:
         raise ExportError("PSn00bSDK not found. Install it and set PSN00BSDK_LIBS "
@@ -923,7 +925,7 @@ def build(out_dir, sdk=None, target=None, log=print):
     target = target or os.environ.get("PSN00BSDK_TARGET", "mipsel-none-elf")
     patch_ldscript(libs, out_dir, target, log)
     bdir = os.path.join(out_dir, "build")
-    gen = ["-G", "Ninja"] if shutil.which("ninja") else []
+    gen = ["-G", "Ninja"] if shutil.which("ninja", path=path) else []
     cmds = [
         ["cmake", "-S", out_dir, "-B", bdir, *gen,
          f"-DCMAKE_TOOLCHAIN_FILE={os.path.join(libs, 'cmake', 'sdk.cmake')}",
@@ -931,9 +933,16 @@ def build(out_dir, sdk=None, target=None, log=print):
         ["cmake", "--build", bdir],
     ]
     env = dict(os.environ, PSN00BSDK_LIBS=libs)
+    if path:
+        env["PATH"] = path
+    cmake = shutil.which("cmake", path=env.get("PATH"))
+    if not cmake:
+        raise ExportError("CMake not found. Install it (cmake.org) or add its folder in App settings / PATH.")
     for cmd in cmds:
+        cmd = [cmake] + cmd[1:]
         log("$ " + " ".join(cmd))
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+                             creationflags=0x08000000 if os.name == "nt" else 0)  # CREATE_NO_WINDOW
         for line in p.stdout:
             log(line.rstrip())
         if p.wait() != 0:

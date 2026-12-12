@@ -1,0 +1,4 @@
+# Linux has no built-in web view that pip can use; the app bundles Qt's
+PyQt6>=6.6
+PyQt6-WebEngine>=6.6
+qtpy>=2.4

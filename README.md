@@ -2,23 +2,36 @@
 
 A game engine and visual editor for making **real Sony PlayStation (PS1) games**.
 
-You build levels in a browser-based editor that previews them the way PS1 hardware draws them. You play-test instantly, then press **Build PS1 Disc**. The result is a genuine PS1 executable (`.exe`) and CD image (`.bin`/`.cue`). They run in PS1 emulators and on real consoles.
+PSXForge is a desktop app. You build levels in an editor that previews them the way PS1 hardware draws them. You play-test instantly, then press **Build PS1 Disc**. The result is a genuine PS1 executable (`.exe`) and CD image (`.bin`/`.cue`). They run in PS1 emulators and on real consoles.
 
 ```
-editor (browser GUI)  ──►  project.json  ──►  exporter  ──►  C code + PSn00bSDK project  ──►  .exe / .bin / .cue
+editor (desktop app)  ──►  project.json  ──►  exporter  ──►  C code + PSn00bSDK project  ──►  .exe / .bin / .cue
      ▲ preview & play mode use the same maths as the PS1 runtime ┘
 ```
 
 ## Quick start
 
+**Download the app** from the repository's **Releases** page (or, for the latest build, the **Actions** tab → *Desktop app* → a finished run → *Artifacts*):
+
+| System | File | First launch |
+|---|---|---|
+| Windows 10/11 | `PSXForge-Windows.exe` | Double-click. The app isn't code-signed, so SmartScreen may say "Windows protected your PC": click **More info → Run anyway**. |
+| macOS | `PSXForge-macOS.zip` | Unzip and move **PSXForge** to Applications. It isn't notarized, so the first time **right-click → Open** (or *System Settings → Privacy & Security → Open Anyway*). |
+| Linux | `PSXForge-Linux.tar.gz` | Extract and run `./PSXForge`. |
+
+Your projects are kept in **Documents/PSXForge/projects** (📂 in the top bar opens the folder), and builds in **Documents/PSXForge/builds**. The first launch copies in the two demo projects. The `demo` project, *Gem Quest*, has two stages. Press **▶ Play** to try it.
+
+Editing, play-testing and **Export C** work straight away. To compile disc images you also need PSn00bSDK (see [Building real PS1 games](#building-real-ps1-games)); tell the app where it is once with `PSXForge --sdk <path>` and it's remembered.
+
+**Running from the source code** (any system with Python 3.10+):
+
 ```bash
-python3 editor/server.py          # opens http://localhost:8642
+pip install -r app/requirements.txt          # Linux: also  pip install -r app/requirements-linux.txt
+python3 psxforge.py                          # the desktop app; projects stay in ./projects
+python3 editor/server.py                     # or the same editor in a web browser (http://localhost:8642)
 ```
 
-Only Python 3 and a modern browser are needed for editing, play-testing and **Export C**.
-To compile disc images you also need PSn00bSDK (see below).
-
-The `demo` project, *Gem Quest*, has two stages. Press **▶ Play** to try it.
+**Packaging the app yourself:** `pyinstaller app/psxforge.spec` makes `dist/PSXForge.exe` (Windows), `dist/PSXForge.app` (macOS) or `dist/PSXForge` (Linux) on that system. The GitHub workflow in `.github/workflows/desktop-app.yml` does this for all three on every push, checks that each app starts and loads the editor (`--self-test`), and attaches them to a release when you push a version tag such as `v0.9.0`.
 
 ## The editor
 
@@ -156,15 +169,15 @@ PSXForge uses [PSn00bSDK](https://github.com/Lameguy64/PSn00bSDK), the open-sour
 
 ```bash
 ./tools/setup_sdk_linux.sh        # installs the MIPS cross-compiler, builds PSn00bSDK into ./sdk
-python3 editor/server.py          # the editor auto-detects ./sdk
+python3 psxforge.py               # the editor auto-detects ./sdk
 ```
 
 **Windows/macOS/other:** install PSn00bSDK and its `mipsel-none-elf` toolchain by following the
 [official instructions](https://github.com/Lameguy64/PSn00bSDK/blob/master/doc/installation.md).
-Then run the server and point it at the SDK:
+Then point PSXForge at the SDK once (it's remembered):
 
 ```bash
-python3 editor/server.py --sdk "C:/Program Files/PSn00bSDK"     # or set PSN00BSDK_LIBS
+PSXForge.exe --sdk "C:/Program Files/PSn00bSDK"      # packaged app; or: python3 psxforge.py --sdk ...
 ```
 
 **Build & Run:** with an emulator available, the **Build & Run** button compiles the disc and opens it straight away. DuckStation, PCSX-Redux and Mednafen are found automatically if they're on your PATH. Otherwise pass a command, with `{file}` standing for the `.cue`:
@@ -203,6 +216,8 @@ node tools/hostsim/parity.mjs projects/scripting_demo/project.json /tmp/sd_host 
 ## Project layout
 
 ```
+psxforge.py             the desktop app: starts the editor server and shows it in a native window
+app/                    app icon, PyInstaller recipe (psxforge.spec), app requirements
 editor/server.py        local web server: save/load, export, build, downloads (Python stdlib only)
 editor/static/          the GUI (no build step, no dependencies)
   js/render.js          PS1-accurate software renderer

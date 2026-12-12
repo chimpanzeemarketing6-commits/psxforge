@@ -1,0 +1,94 @@
+# Builds the PSXForge desktop app for Windows, macOS and Linux, checks that each
+# one starts and loads the editor (--self-test), and uploads the programs.
+# Pushing a tag like v0.9.0 also publishes them as a GitHub release.
+name: Desktop app
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # for publishing releases on tags
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows
+          - os: macos-latest
+            name: macOS
+          - os: ubuntu-22.04
+            name: Linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Linux system libraries (Qt web engine, virtual display)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libopengl0 libxkbcommon0 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libnss3 libasound2 xvfb
+
+      - name: Python packages
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt
+          if [ "$RUNNER_OS" = "Linux" ]; then pip install -r app/requirements-linux.txt; fi
+
+      - name: Package
+        run: pyinstaller --noconfirm app/psxforge.spec
+
+      - name: Self-test (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP "psxdata"
+          $p = Start-Process -FilePath "dist\PSXForge.exe" -ArgumentList "--self-test","--data-dir",$data -Wait -PassThru
+          Get-Content (Join-Path $data "psxforge.log") -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "self-test failed ($($p.ExitCode))" }
+
+      - name: Self-test (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: dist/PSXForge.app/Contents/MacOS/PSXForge --self-test --data-dir "$RUNNER_TEMP/psxdata"
+
+      - name: Self-test (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: xvfb-run -a dist/PSXForge --self-test --data-dir "$RUNNER_TEMP/psxdata"
+
+      - name: Bundle
+        shell: bash
+        run: |
+          mkdir -p out
+          case "$RUNNER_OS" in
+            Windows) cp dist/PSXForge.exe out/PSXForge-Windows.exe ;;
+            macOS)   ditto -c -k --keepParent dist/PSXForge.app out/PSXForge-macOS.zip ;;
+            Linux)   tar -C dist -czf out/PSXForge-Linux.tar.gz PSXForge ;;
+          esac
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PSXForge-${{ matrix.name }}
+          path: out/*
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
