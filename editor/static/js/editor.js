@@ -1,6 +1,6 @@
 // PSXForge editor - main UI.
 import { PS1Renderer, W, H, GEOM_SCREEN, NEAR_Z } from "./render.js";
-import { compileMesh, compileScene, sceneTree, MAX_DEPTH, compileTexture, toEngine, fromEngine, BEHAVIORS, B, A, FLAG_HIDDEN, ACTIONS, CAM_MODES, SFX_EVENTS, soundIndex } from "./compile.js";
+import { compileAnims, animSample, animKeys, ANIM_MODES, compileMesh, compileScene, sceneTree, MAX_DEPTH, compileTexture, toEngine, fromEngine, BEHAVIORS, B, A, FLAG_HIDDEN, ACTIONS, CAM_MODES, SFX_EVENTS, soundIndex } from "./compile.js";
 import { AudioPlayer, loadDefaultSounds, defaultSounds, resolveSounds, sfxIndices, soundBytes, importAudioFile, SPU_RAM, WAVES } from "./audio.js";
 import { PRIMITIVES, parseOBJ, demoProject, newEntity, newScene, defaultParams, proceduralTexture, makePlane, makeHero, makeFlag } from "./geometry.js";
 import { Game, scriptLoadPct } from "./game.js";
@@ -249,7 +249,17 @@ function renderEditor() {
     if (d.mesh < 0 || d.mesh >= S.meshC.length || sc.entities[i].editorHidden) return;
     const m = S.meshC[d.mesh];
     const tint = isSel(i) ? (i === S.sel.idx ? [255, 230, 120] : [255, 190, 90]) : null;
-    renderer.drawMesh(m, { ...d }, csc, m.texture >= 0 ? S.texC[m.texture] : null, i, tint);
+    const dd = { ...d }, ap = S.animPrev, src = sc.entities[i];
+    if (ap && ap.ent === i && src.anim) {
+      const clip = compileAnims({ anims: (S.project.anims || []).filter(a => a.name === src.anim).slice(0, 1) })[0];
+      if (clip) {
+        const o = animSample(clip, ap.at);
+        dd.x += o.x; dd.y += o.y; dd.z += o.z;
+        dd.rx = (dd.rx + o.rx) & 4095; dd.ry = (dd.ry + o.ry) & 4095; dd.rz = (dd.rz + o.rz) & 4095;
+        dd.scale = (d.scale * o.scale) >> 12;
+      }
+    }
+    renderer.drawMesh(m, dd, csc, m.texture >= 0 ? S.texC[m.texture] : null, i, tint);
   });
   renderer.end(csc.fog_on ? csc.fog : csc.bg);
   drawOverlay(csc);
@@ -672,7 +682,7 @@ function readInput() {
 
 function compiledScenes(scripts = []) {
   const { sounds } = resolveSounds(S.project);
-  return S.project.scenes.map(s => compileScene(s, S.project.meshes, sounds, S.project.scenes.length, scripts));
+  return S.project.scenes.map(s => compileScene(s, S.project.meshes, sounds, S.project.scenes.length, scripts, true, S.project.anims || []));
 }
 async function startPlay(fromTitle = false, spawn = null) {
   if (S.starting) return;
@@ -749,6 +759,15 @@ function loop(t) {
         S.perfOps = 0; S.perfN = 0;
       }
     }
+  } else if (S.animPrev?.playing && S.project) {
+    const ap = S.animPrev, n = Math.floor((t - ap.last) / (1000 / 60));
+    if (n > 0) {
+      ap.last += n * 1000 / 60; ap.at = (ap.at + n) % (ap.span + 1);
+      const sl = $("#animScrub"), lb = $("#animFrame");
+      if (sl) sl.value = ap.at;
+      if (lb) lb.textContent = ap.at;
+    }
+    renderEditor(); S.needsRender = false;
   } else if (S.needsRender && S.project) {
     S.needsRender = false;
     renderEditor();
@@ -827,7 +846,98 @@ function deleteSelected() {
   });
   else if (kind === "mesh") deleteMesh(idx);
   else if (kind === "texture") deleteTexture(idx);
+  else if (kind === "anim") deleteAnim(idx);
 }
+function allEntities() { return [...S.project.scenes.flatMap(s => s.entities), ...(S.project.prefabs || []).flatMap(p => p.entities)]; }
+function deleteAnim(i) {
+  const name = S.project.anims[i].name, users = allEntities().filter(e => e.anim === name);
+  if (users.length && !confirm(`${users.length} object(s) use "${name}". Delete it?`)) return;
+  mutate(() => {
+    S.project.anims.splice(i, 1);
+    for (const e of users) { delete e.anim; delete e.animStopped; }
+    S.sel = { kind: "scene", idx: -1 };
+  });
+}
+function newAnim(forEnt = null) {
+  const p = S.project, names = new Set((p.anims || []).map(a => a.name));
+  let name = "Anim"; for (let n = 1; names.has(name); n++) name = `Anim ${n}`;
+  mutate(() => {
+    (p.anims || (p.anims = [])).push({ name, mode: "loop", smooth: true,
+      keys: [{ t: 0, pos: [0, 0, 0], rot: [0, 0, 0], scale: 1 }, { t: 60, pos: [0, 32, 0], rot: [0, 0, 0], scale: 1 }, { t: 120, pos: [0, 0, 0], rot: [0, 0, 0], scale: 1 }] });
+    if (forEnt) forEnt.anim = name;
+    else S.sel = { kind: "anim", idx: p.anims.length - 1 };
+  });
+}
+// Entity inspector: pick a clip, preview it on the object, scrub the timeline.
+function animSection(e, idx) {
+  const anims = S.project.anims || [];
+  const opts = [["", "(none)"], ...anims.map(a => [a.name, a.name]), ["__new", "+ New animation…"]];
+  const out = [field("Animation", el("select", { onchange: ev => {
+    const v = ev.target.value;
+    if (v === "__new") newAnim(e);
+    else mutate(() => { if (v) e.anim = v; else { delete e.anim; delete e.animStopped; } });
+  } }, opts.map(([v, l]) => el("option", { value: v, selected: v === (e.anim || "") }, l))))];
+  const ai = anims.findIndex(a => a.name === e.anim);
+  if (ai < 0) return out;
+  const clip = compileAnims({ anims: [anims[ai]] })[0], span = clip.mode === 2 ? 2 * clip.length : clip.length;
+  const prev = S.animPrev && S.animPrev.ent === idx ? S.animPrev : null;
+  const lbl = el("span", { class: "tag", id: "animFrame" }, `${prev ? prev.at : 0}`);
+  const scrub = el("input", { type: "range", id: "animScrub", min: 0, max: span, value: prev ? prev.at : 0, oninput: ev => {
+    S.animPrev = { ent: idx, at: +ev.target.value, playing: false, span };
+    lbl.textContent = ev.target.value; S.needsRender = true;
+  } });
+  const playing = prev && prev.playing;
+  out.push(
+    field("Starts stopped", checkIn(e.animStopped, v => e.animStopped = v)),
+    field("Timeline", el("div", { class: "scrub" }, scrub, lbl)),
+    el("div", { class: "row" },
+      el("button", { onclick: () => { if (playing) animPreviewStop(); else S.animPrev = { ent: idx, at: 0, playing: true, span, last: performance.now() }; renderInspector(); } }, playing ? "■ Stop preview" : "▶ Preview"),
+      el("button", { onclick: () => { animPreviewStop(); select("anim", ai); } }, "Edit keys")),
+    el("div", { class: "help" }, (e.animStopped ? "Waits for play_anim() in a script or a trigger's Animate action. " : "Plays from the start of the stage. ") +
+      "The clip's moves are added on top of the behaviour and scripts; collision boxes don't scale."));
+  return out;
+}
+
+// Animation clip inspector: settings and a keyframe table.
+function animInspector(ins, idx) {
+  const p = S.project, a = p.anims[idx], keys = a.keys || (a.keys = []);
+  const users = allEntities().filter(e => e.anim === a.name).length;
+  const rename = v => {
+    v = v.trim();
+    if (!v || v === a.name) return;
+    if (p.anims.some((x, j) => j !== idx && x.name === v)) return toast("Another animation has that name");
+    for (const e of allEntities()) if (e.anim === a.name) e.anim = v;
+    a.name = v;
+  };
+  const sorted = keys.slice().sort((x, y) => (x.t || 0) - (y.t || 0));
+  const { length } = animKeys(a);
+  ins.append(
+    el("h3", {}, a.name, el("small", {}, "animation")),
+    field("Name", textIn(a.name, rename)),
+    field("Playback", selectIn([["loop", "Loop"], ["once", "Once"], ["pingpong", "Ping-pong"]], a.mode || "loop", v => a.mode = v)),
+    field("Smooth", checkIn(a.smooth, v => a.smooth = v)),
+    field("Length (frames)", numIn(a.length || 0, v => { v = Math.max(0, Math.trunc(v)); if (v) a.length = v; else delete a.length; })),
+    el("div", { class: "help" }, `${length} frames = ${(length / 60).toFixed(2)} s at 60 fps. Length 0 means "until the last key". ` +
+      "Each key moves, turns and scales the object relative to where it is placed (editor axes, Y up)."),
+    ...sorted.map(k => el("div", { class: "keycard" },
+      el("div", { class: "keyhead" }, "◆ Key at frame ",
+        el("input", { type: "number", value: k.t || 0, min: 0, step: 5, onchange: ev => mutate(() => k.t = Math.max(0, Math.min(65535, Math.trunc(+ev.target.value) || 0))) }),
+        el("span", { class: "tag" }, `${((k.t || 0) / 60).toFixed(2)}s`),
+        el("button", { class: "small", title: "Delete key", onclick: () => mutate(() => keys.splice(keys.indexOf(k), 1)) }, "✕")),
+      field("Move", vecIn(k.pos || [0, 0, 0], v => k.pos = v, 8)),
+      field("Turn °", vecIn(k.rot || [0, 0, 0], v => k.rot = v, 15)),
+      field("Scale", numIn(k.scale ?? 1, v => k.scale = Math.max(0, Math.min(7.9, v)), 0.1)))),
+    el("div", { class: "row" },
+      el("button", { onclick: () => mutate(() => { const last = sorted[sorted.length - 1] || { t: 0 }; keys.push({ ...JSON.parse(JSON.stringify(last)), t: (last.t || 0) + 30 }); }) }, "+ Add key"),
+      el("button", { onclick: () => mutate(() => { const c = JSON.parse(JSON.stringify(a)); c.name = a.name + " copy"; p.anims.push(c); S.sel = { kind: "anim", idx: p.anims.length - 1 }; }) }, "Duplicate"),
+      el("button", { class: "danger", onclick: () => deleteAnim(idx) }, "Delete")),
+    el("div", { class: "help" }, `Used by ${users} object${users === 1 ? "" : "s"}. Pick it in an object's Animation field, then use ▶ Preview there to watch it in the viewport. ` +
+      "Scripts: play_anim(obj), stop_anim(obj), anim_playing(obj). Triggers: the Animate action."),
+  );
+}
+
+// Editor preview of an object's animation (doesn't change the project).
+function animPreviewStop() { if (S.animPrev) { S.animPrev = null; S.needsRender = true; } }
 function deleteMesh(i) {
   const users = S.project.scenes.reduce((a, s) => a + s.entities.filter(e => e.mesh === i).length, 0);
   if (users && !confirm(`${users} entities use this mesh; they'll become invisible. Delete?`)) return;
@@ -892,6 +1002,12 @@ function refreshUI() {
     tl.append(el("li", { class: S.sel.kind === "texture" && S.sel.idx === i ? "sel" : "", onclick: () => select("texture", i) },
       textureToCanvas(t), t.name, el("span", { class: "tag" }, `${t.w}×${t.h}`)));
   });
+  const al = $("#animList");
+  al.innerHTML = "";
+  (S.project.anims || []).forEach((a, i) => {
+    al.append(el("li", { class: S.sel.kind === "anim" && S.sel.idx === i ? "sel" : "", onclick: () => select("anim", i) },
+      "🎞 ", a.name, el("span", { class: "tag" }, `${(a.keys || []).length} keys · ${(animKeys(a).length / 60).toFixed(1)}s`)));
+  });
   renderSoundList();
   renderPrefabList();
   renderInspector();
@@ -916,6 +1032,7 @@ function selectIn(options, val, set, opts = {}) {
 }
 
 function renderInspector() {
+  if (S.animPrev && !(S.sel.kind === "entity" && S.sel.idx === S.animPrev.ent)) animPreviewStop();
   const ins = $("#inspector");
   ins.innerHTML = "";
   const { kind, idx } = S.sel, p = S.project;
@@ -964,6 +1081,7 @@ function renderInspector() {
     if (e.behavior !== "player") {
       ins.append(field("Spawn pool", numIn(e.pool || 0, v => { v = Math.max(0, Math.min(64, Math.trunc(v) || 0)); if (v) e.pool = v; else delete e.pool; })));
       if (e.pool) ins.append(el("div", { class: "help" }, `A template: the game gets ${e.pool} hidden cop${e.pool > 1 ? "ies" : "y"} of this object. A script brings one in with spawn("${e.name}", x, y, z), and destroy() puts it back.`));
+      ins.append(...animSection(e, idx));
     }
     const pr = e.params || (e.params = {});
     const sounds = resolveSounds(p).sounds;
@@ -1029,6 +1147,8 @@ function renderInspector() {
     );
   } else if (kind === "sound") {
     soundInspector(ins, idx);
+  } else if (kind === "anim") {
+    animInspector(ins, idx);
   } else if (kind === "game") {
     const rs = resolveSounds(p), sOpts = [["", "(none)"], ...rs.sounds.map(x => [x.name, x.name])];
     const sfxTable = el("div", { class: "sfxmap" }, el("div", { class: "sub" }, "Sound effects"),
@@ -1107,7 +1227,7 @@ function actionsEditor(e, sounds) {
     if (t === "message") row.append(
       el("textarea", { rows: 3, maxlength: 144, value: a.text || "", onchange: ev => mutate(() => a.text = ev.target.value) }, a.text || ""),
       field("Show frames", numIn(a.frames ?? 180, v => a.frames = Math.max(1, v), 30)));
-    if (["enable", "disable", "toggle"].includes(t)) row.append(field("Target", selectIn([["", "(choose)"], ...names.map(n => [n, n])], a.target ?? "", v => a.target = v)));
+    if (["enable", "disable", "toggle", "animate"].includes(t)) row.append(field("Target", selectIn([["", "(choose)"], ...names.map(n => [n, n])], a.target ?? "", v => a.target = v)));
     if (t === "teleport" || t === "checkpoint") row.append(field("Position", vecIn(a.pos || [0, 0, 0], v => a.pos = v, 16)),
       el("button", { onclick: () => mutate(() => { const pl = scene().entities.find(x => x.behavior === "player"); a.pos = (pl ? pl.pos : e.pos).slice(); }) }, "Use player start"));
     if (t === "scene") row.append(field("Scene", selectIn(S.project.scenes.map((sc, k) => [k, `${k + 1}. ${sc.name}`]), a.scene ?? 0, v => a.scene = v)));
@@ -2330,6 +2450,7 @@ function wire() {
   const pb = $("#primButtons");
   for (const name of Object.keys(PRIMITIVES)) pb.append(el("button", { onclick: () => mutate(() => { S.project.meshes.push(PRIMITIVES[name]()); S.sel = { kind: "mesh", idx: S.project.meshes.length - 1 }; }, { assets: true }) }, "+ " + name));
 
+  $("#btnNewAnim").onclick = () => newAnim();
   $("#objFile").onchange = async ev => {
     const files = [...ev.target.files]; ev.target.value = "";
     if (!files.length) return;

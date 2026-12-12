@@ -226,3 +226,11 @@ button.wide { width: 100%; }
 .impgrid { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 12px; align-items: start; }
 .impgrid .field input:not([type=checkbox]), .impgrid .field select { width: 100%; box-sizing: border-box; }
 .imprev { border: 1px solid var(--line, #333); border-radius: 4px; background: #15171c; }
+
+/* animation clips */
+.keycard { border: 1px solid var(--line, #333); border-radius: 4px; padding: 4px 6px; margin: 6px 0; }
+.keyhead { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 2px; }
+.keyhead input { width: 64px; }
+.keyhead button { margin-left: auto; padding: 1px 6px; }
+.scrub { display: flex; gap: 6px; align-items: center; }
+.scrub input[type=range] { flex: 1; min-width: 0; }

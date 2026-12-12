@@ -7,7 +7,7 @@
 // one load buffer (the biggest level's meshes) is in RAM.
 // After a build, the exporter reports the exact figure from the .elf.
 import { usesCard } from "./game.js";
-import { compileScene, expandPools } from "./compile.js";
+import { compileScene, expandPools, animKeys } from "./compile.js";
 import { resolveSounds, soundBytes, SPU_RAM } from "./audio.js";
 
 export const KB = 1024;
@@ -18,7 +18,7 @@ export const RAM_USABLE = RAM_TOTAL - RAM_KERNEL - RAM_STACK;
 // engine.c + libpsn00b code, plus the engine's static buffers (2 x 96 KB
 // drawing packets, 2 x 8 KB ordering tables, script variables, entity state).
 // Measured: demo.elf text+data+bss minus scene_data.o.
-export const ENGINE_BYTES = 316072;
+export const ENGINE_BYTES = 325036;
 export const VRAM_TOTAL = 1024 * KB;
 const VRAM_FRAMEBUFFERS = 2 * 320 * 240 * 2;  // double-buffered 320x240, 16-bit
 const VRAM_FONT = 4 * 128 * 2 + 256 * 2;      // debug font (FntLoad) + its CLUT, approx.
@@ -26,7 +26,7 @@ const VRAM_TEXPAGE = 64 * 256 * 2;            // each texture gets one 4bpp page
 const SECTOR = 2048;
 
 // MIPS sizes (engine.h, checked with mipsel-gcc)
-const SZ = { face: 22, vert: 8, mesh: 16, tex: 12, snd: 12, action: 10, func: 4, script: 32, ent: 52, scene: 96, game: 80, blob: 8, ptr: 4 };
+const SZ = { face: 22, vert: 8, mesh: 16, tex: 12, snd: 12, action: 10, func: 4, script: 32, ent: 52, scene: 96, game: 88, anim: 12, key: 16, blob: 8, ptr: 4 };
 const a4 = n => (n + 3) & ~3;
 const str = s => a4(new TextEncoder().encode(s || "").length + 1);
 const tris = m => (m.faces || []).reduce((n, f) => n + Math.max(0, (f.v || []).length - 2), 0);
@@ -75,6 +75,8 @@ export function memoryEstimate(project, scripts = []) {
     for (const t of cs.strings) parts.scenes += SZ.ptr + str(t);
     for (const n of cs.names) parts.scenes += SZ.ptr + str(n);
   }
+  // animation clips: a table entry plus 16 bytes a key
+  for (const c of project.anims || []) parts.scenes += SZ.anim + SZ.key * animKeys(c).keys.length;
   for (const r of scripts) {
     if (!r || !r.ok) continue;
     parts.scripts += SZ.script + str(r.name) + a4((r.code || []).length) + SZ.func * (r.funcs || []).length;

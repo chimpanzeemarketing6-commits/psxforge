@@ -34,7 +34,8 @@ RUNTIME = os.path.join(ROOT, "runtime")
 BEHAVIORS = ["static", "player", "spinner", "collect", "patrol", "goal", "mover", "hazard",
              "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin"]
 ACTIONS = ["message", "enable", "disable", "toggle", "teleport", "scene", "sound",
-           "checkpoint", "score", "life", "hurt", "clear", "music"]
+           "checkpoint", "score", "life", "hurt", "clear", "music", "animate"]
+ANIM_MODES = ["loop", "once", "pingpong"]
 SFX_EVENTS = ["jump", "coin", "gem", "hurt", "stomp", "spring", "key", "door",
               "checkpoint", "clear", "select", "message", "1up"]
 CAM_MODES = ["follow", "fixed", "side", "top"]
@@ -447,7 +448,7 @@ def mesh_bounds(m, rot, scale):
 
 # ---------------------------------------------------------------- entities --
 
-def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0)):
+def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0, 0)):
     beh = e.get("behavior", "static")
     if beh not in BEHAVIORS:
         raise ExportError(f"entity '{e.get('name')}' has unknown behaviour '{beh}'")
@@ -466,6 +467,8 @@ def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0)
         flags |= 8
     if e.get("shadow"):
         flags |= 16
+    if e.get("anim") and e.get("animStopped"):
+        flags |= 32
     pos = to_engine(e.get("pos", [0, 0, 0]))
     rot = e.get("rot", [0, 0, 0])
     scale = float(e.get("scale", 1.0))
@@ -526,7 +529,7 @@ def export_entity(e, meshes, warnings, action_range=(0, 0), extra=(-1, -1, 0, 0)
             *[max(1, i16(x, what + " box")) for x in (hx, hy, hz)],
             *[i16(x, what + " param") for x in p]]
     vals += list(extra)
-    return ("\t{ %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, {%d, %d, %d, %d}, %d, %d, %d, %d, 0 }"
+    return ("\t{ %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, {%d, %d, %d, %d}, %d, %d, %d, %d, %d }"
             % tuple(vals)), beh
 
 
@@ -559,7 +562,7 @@ def export_actions(e, names, sounds, scenes, strings, warnings):
         if t not in ACTIONS:
             raise ExportError(f"{what} has an unknown action '{t}'")
         target, va, vb, vc = -1, 0, 0, 0
-        if t in ("enable", "disable", "toggle"):
+        if t in ("enable", "disable", "toggle", "animate"):
             target = names.get(a.get("target"), -1)
             if target < 0:
                 warnings.append(f"{what}: action '{t}' targets missing entity '{a.get('target')}'")
@@ -681,7 +684,7 @@ def expand_pools(elist):
     return out
 
 
-def export_scene(s, idx, meshes, warnings, sounds=(), scenes=(), scripts=()):
+def export_scene(s, idx, meshes, warnings, sounds=(), scenes=(), scripts=(), anims=()):
     ents = []
     behs = []
     elist = expand_pools(s.get("entities", []))
@@ -708,7 +711,14 @@ def export_scene(s, idx, meshes, warnings, sounds=(), scenes=(), scripts=()):
             actions += acts
             if not acts:
                 warnings.append(f"trigger '{e.get('name')}' has no actions")
-        line, beh = export_entity(e, meshes, warnings, rng, (parent[ei], sidx, voff, depth[ei]))
+        anim = 0
+        if e.get("anim"):
+            names_a = [a.get("name") for a in anims]
+            if e["anim"] in names_a:
+                anim = names_a.index(e["anim"]) + 1
+            else:
+                warnings.append(f"'{e.get('name')}' uses a missing animation '{e['anim']}'")
+        line, beh = export_entity(e, meshes, warnings, rng, (parent[ei], sidx, voff, depth[ei], anim))
         ents.append(line)
         behs.append(beh)
     if not ents:
@@ -805,7 +815,7 @@ def generate_scene_data(project):
         for w in r["warnings"]:
             warnings.append(f"script '{r['name']}' line {w['line']}: {w['msg']}")
     for i, s in enumerate(scenes):
-        d, e = export_scene(s, i, meshes, warnings, sounds, scenes, scripts)
+        d, e = export_scene(s, i, meshes, warnings, sounds, scenes, scripts, project.get("anims") or [])
         parts.append(d)
         scene_entries.append(e)
 
@@ -823,6 +833,9 @@ def generate_scene_data(project):
     parts.append(table("PFScene", "scenes", scene_entries))
     parts.append(table("PFSound", "sounds", snd_entries))
     parts.append(table("PFScript", "scripts", script_entries))
+    anim_c, nanims = export_anims(project, warnings)
+    parts.append(anim_c)
+    refs["anims"] = "anims" if nanims else "0"
     gamedat = None
     if disc:
         gamedat, disc_c = build_gamedat(scenes, meshes, tex_blobs, snd_blobs, mesh_blobs)
@@ -833,14 +846,53 @@ def generate_scene_data(project):
     tb = rgb(project.get("titleBg"), (20, 10, 40))
     sfx_idx = [sound_index(sounds, sfx.get(ev)) for ev in SFX_EVENTS]
     parts.append("const PFGame pf_game = { %s, %s, %s, %d, %s, %d, scenes, %d, %d, {%d,%d,%d}, "
-                 "%s, %d, {%s}, %d, %s, %d, %d };" % (
+                 "%s, %d, {%s}, %d, %s, %d, %d, %s, %d };" % (
         c_str(project.get("title", project.get("name", "PSXFORGE GAME"))[:24]),
         c_str(project.get("subtitle", "MADE WITH PSXFORGE")[:36]),
         refs["meshes"], len(mesh_entries), refs["textures"], len(tex_entries), len(scene_entries),
         clamp(int(project.get("lives", 3)), 1, 99), *tb,
         refs["sounds"], len(snd_entries), ",".join(map(str, sfx_idx)), sound_index(sounds, project.get("titleMusic")),
-        refs["scripts"], len(script_entries), game_flags(project)))
+        refs["scripts"], len(script_entries), game_flags(project), refs["anims"], nanims))
     return "\n\n".join(parts) + "\n", warnings, gamedat
+
+
+def anim_keys(clip):
+    """A clip's keys sorted by frame, starting at frame 0, and its length.
+    (Mirrored by compile.js animKeys.)"""
+    keys = sorted((k for k in clip.get("keys") or []), key=lambda k: int(k.get("t", 0)))
+    keys = [k for k in keys if int(k.get("t", 0)) >= 0]
+    if not keys or int(keys[0].get("t", 0)) > 0:
+        keys = [{"t": 0}] + keys
+    last = int(keys[-1].get("t", 0))
+    length = clamp(int(clip.get("length") or last or 1), 1, 65535)
+    return keys, length
+
+
+def export_anims(project, warnings):
+    clips = project.get("anims") or []
+    if len(clips) > 255:
+        raise ExportError("a game can have at most 255 animations")
+    if not clips:
+        return "/* no anims */", 0
+    out, tab = [], []
+    for i, c in enumerate(clips):
+        what = f"animation '{c.get('name')}'"
+        keys, length = anim_keys(c)
+        rows = []
+        for k in keys:
+            px, py, pz = to_engine(k.get("pos") or [0, 0, 0])
+            r = k.get("rot") or [0, 0, 0]
+            rows.append("{ %d, %d, %d, %d, %d, %d, %d, %d }" % (
+                clamp(int(k.get("t", 0)), 0, 65535),
+                i16(jround(px), what), i16(jround(py), what), i16(jround(pz), what),
+                *(i16(sg * jround(float(d) * ONE / 360.0), what + " rotation (at most 8 turns)") for sg, d in zip((1, -1, -1), r)),
+                i16(jround(float(k.get("scale", 1)) * ONE), what + " scale")))
+        out.append(f"static const PFKey anim{i}_k[{len(rows)}] = {{ " + ", ".join(rows) + " };")
+        mode = c.get("mode", "loop")
+        tab.append("\t{ anim%d_k, %d, %d, %d, %d }" % (i, len(rows), length,
+                   ANIM_MODES.index(mode) if mode in ANIM_MODES else 0, 1 if c.get("smooth") else 0))
+    out.append(f"static const PFAnim anims[{len(tab)}] = {{\n" + ",\n".join(tab) + "\n};")
+    return "\n".join(out), len(tab)
 
 
 def game_flags(project):

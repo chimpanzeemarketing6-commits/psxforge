@@ -91,6 +91,9 @@ BUILTINS = {
     "has_save":     (28, 0, (), (), "has_save(): is there a save on the memory card"),
     "get_global":   (29, 1, (), (), "get_global(i): one of 32 values (0-31) that last across stages and are saved with save_game()"),
     "set_global":   (30, 2, (), (), "set_global(i, v): set global value i (0-31); a new game clears them"),
+    "play_anim":    (31, 1, (), (), "play_anim(obj): play the object's animation from the start"),
+    "stop_anim":    (32, 1, (), (), "stop_anim(obj): pause the object's animation where it is"),
+    "anim_playing": (33, 1, (), (), "anim_playing(obj): is its animation running (a 'once' clip stops at the end)"),
 }
 BUILTIN_DEFAULTS = {"message": {1: 180}}
 

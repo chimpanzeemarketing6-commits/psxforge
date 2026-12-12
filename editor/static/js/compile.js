@@ -6,13 +6,60 @@ export const BEHAVIORS = ["static", "player", "spinner", "collect", "patrol", "g
   "checkpoint", "spring", "key", "door", "trigger", "chaser", "falling", "coin"];
 export const B = Object.fromEntries(BEHAVIORS.map((b, i) => [b.toUpperCase(), i]));
 export const ACTIONS = ["message", "enable", "disable", "toggle", "teleport", "scene", "sound",
-  "checkpoint", "score", "life", "hurt", "clear", "music"];
+  "checkpoint", "score", "life", "hurt", "clear", "music", "animate"];
 export const A = Object.fromEntries(ACTIONS.map((b, i) => [b.toUpperCase(), i]));
 export const SFX_EVENTS = ["jump", "coin", "gem", "hurt", "stomp", "spring", "key", "door",
   "checkpoint", "clear", "select", "message", "1up"];
 export const SFX = Object.fromEntries(SFX_EVENTS.map((b, i) => [b.toUpperCase(), i]));
 export const CAM_MODES = ["follow", "fixed", "side", "top"];
-export const FLAG_SOLID = 1, FLAG_HIDDEN = 2, FLAG_STOMP = 4, FLAG_DISABLED = 8, FLAG_SHADOW = 16;
+export const FLAG_SOLID = 1, FLAG_HIDDEN = 2, FLAG_STOMP = 4, FLAG_DISABLED = 8, FLAG_SHADOW = 16, FLAG_ANIM_STOP = 32;
+export const ANIM_MODES = ["loop", "once", "pingpong"];
+
+// export.py anim_keys(): keys sorted by frame, starting at 0, and the length.
+export function animKeys(clip) {
+  let keys = (clip.keys || []).filter(k => Math.trunc(k.t || 0) >= 0).slice().sort((a, b) => Math.trunc(a.t || 0) - Math.trunc(b.t || 0));
+  if (!keys.length || Math.trunc(keys[0].t || 0) > 0) keys = [{ t: 0 }, ...keys];
+  const last = Math.trunc(keys[keys.length - 1].t || 0);
+  return { keys, length: clamp(Math.trunc(clip.length || last || 1), 1, 65535) };
+}
+
+// engine.c anim_apply(): a compiled clip's offset at clock value `at`.
+export function animSample(a, at) {
+  const L = a.length || 1;
+  let t = at;
+  if (a.mode === 2) t = t <= L ? t : 2 * L - t;
+  else if (t > L) t = L;
+  const k = a.keys;
+  let k0 = k[0], k1 = k[0], f = 0;
+  if (k.length > 1 && t > k[0].t) {
+    let j = 0;
+    while (j + 1 < k.length && k[j + 1].t <= t) j++;
+    k0 = k[j]; k1 = j + 1 < k.length ? k[j + 1] : k0;
+    if (k1 !== k0) {
+      f = Math.trunc(((t - k0.t) << 12) / (k1.t - k0.t));
+      if (a.smooth) f = (((f * f) >> 12) * (3 * ONE - 2 * f)) >> 12;
+    }
+  }
+  const lerp = n => k0[n] + (((k1[n] - k0[n]) * f) >> 12);
+  return { x: lerp("x"), y: lerp("y"), z: lerp("z"), rx: lerp("rx"), ry: lerp("ry"), rz: lerp("rz"), scale: lerp("scale") };
+}
+
+// export.py export_anims(): clips in engine units.
+export function compileAnims(project) {
+  return (project.anims || []).map(c => {
+    const { keys, length } = animKeys(c);
+    const mode = ANIM_MODES.indexOf(c.mode || "loop");
+    return {
+      name: c.name, length, mode: mode < 0 ? 0 : mode, smooth: c.smooth ? 1 : 0,
+      keys: keys.map(k => {
+        const [x, y, z] = toEngine(k.pos || [0, 0, 0]).map(Math.round), r = k.rot || [0, 0, 0];
+        return { t: clamp(Math.trunc(k.t || 0), 0, 65535), x, y, z,
+          rx: Math.round(+r[0] * ONE / 360), ry: -Math.round(+r[1] * ONE / 360) | 0, rz: -Math.round(+r[2] * ONE / 360) | 0,
+          scale: Math.round(+(k.scale ?? 1) * ONE) };
+      }),
+    };
+  });
+}
 export const FACE_DOUBLE = 1, FACE_UNLIT = 2, FACE_SEMI = 4, FACE_FLOOR = 8;
 
 // Same approximation as libpsn00b's isin() (coranac isin_S4), so play mode
@@ -124,7 +171,7 @@ export function compileEntity(e, meshes, actionRange = [0, 0]) {
   return {
     mesh, behavior: beh,
     flags: (e.solid ? FLAG_SOLID : 0) | (e.hidden ? FLAG_HIDDEN : 0) | (e.stompable ? FLAG_STOMP : 0) |
-      (e.startDisabled ? FLAG_DISABLED : 0) | (e.shadow ? FLAG_SHADOW : 0),
+      (e.startDisabled ? FLAG_DISABLED : 0) | (e.shadow ? FLAG_SHADOW : 0) | (e.anim && e.animStopped ? FLAG_ANIM_STOP : 0),
     x: pos[0], y: pos[1], z: pos[2],
     rx: degToAng(rot[0]), ry: (ONE - degToAng(rot[1])) % ONE, rz: (ONE - degToAng(rot[2])) % ONE,
     scale: Math.round(scale * ONE),
@@ -164,7 +211,7 @@ function compileActions(e, names, sounds, nscenes, strings) {
     if (t < 0) continue;
     let target = -1, va = 0, vb = 0, vc = 0;
     const ty = ACTIONS[t];
-    if (ty === "enable" || ty === "disable" || ty === "toggle") target = names.has(a.target) ? names.get(a.target) : -1;
+    if (ty === "enable" || ty === "disable" || ty === "toggle" || ty === "animate") target = names.has(a.target) ? names.get(a.target) : -1;
     else if (ty === "message") { va = strings.length; strings.push(wrapText(a.text || "")); vb = clamp(Math.trunc(a.frames ?? 180), 0, 32767); }
     else if (ty === "teleport" || ty === "checkpoint") [va, vb, vc] = toEngine(a.pos || [0, 0, 0]).map(i16);
     else if (ty === "scene") va = clamp(Math.trunc(a.scene ?? 0), 0, Math.max(0, nscenes - 1));
@@ -218,7 +265,7 @@ export function expandPools(list) {
 
 // scripts: [{name, ...compiler result}] in project order (missing/broken ones: { name, ok: false, vars: [] })
 // pools: expand spawn pools like the exporter (off for editor views, where indices must match the entity list)
-export function compileScene(s, meshes, sounds = [], nscenes = 1, scripts = [], pools = true) {
+export function compileScene(s, meshes, sounds = [], nscenes = 1, scripts = [], pools = true, anims = []) {
   const L = norm(toEngine(s.lightDir || [0.4, 1, -0.3])).map(x => Math.round(x * ONE));
   const cam = s.camera || {};
   const list = pools ? expandPools(s.entities || []) : (s.entities || []);
@@ -238,6 +285,7 @@ export function compileScene(s, meshes, sounds = [], nscenes = 1, scripts = [], 
     ce.parent = tree.parent[ei];
     ce.depth = Math.max(0, tree.depth[ei]);
     ce.script = -1; ce.vars = 0;
+    ce.anim = e.anim ? anims.findIndex(a => a.name === e.anim) + 1 : 0;
     const si = e.script ? scriptNames.indexOf(e.script) : -1;
     if (si >= 0) {
       ce.script = si; ce.vars = varInit.length;

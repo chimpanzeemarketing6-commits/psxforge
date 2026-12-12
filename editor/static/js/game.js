@@ -1,7 +1,7 @@
 // PSXForge - play-mode simulation. A direct port of runtime/engine.c game
 // logic (same fixed-point maths, same frame timing) so that testing in the
 // editor behaves like the real PlayStation build. Keep the two in sync.
-import { B, A, SFX, FLAG_SOLID, FLAG_HIDDEN, FLAG_STOMP, FLAG_DISABLED, FLAG_SHADOW, isin, icos, ONE } from "./compile.js";
+import { B, A, SFX, FLAG_SOLID, FLAG_HIDDEN, FLAG_STOMP, FLAG_DISABLED, FLAG_SHADOW, FLAG_ANIM_STOP, compileAnims, animSample, isin, icos, ONE } from "./compile.js";
 import { scriptCall, updateTree, CB } from "./vm.js";
 
 // PS1 pad bits (psxpad.h), used by scripts' btn()/pressed()
@@ -50,6 +50,7 @@ export class Game {
     this.sfxMap = opts.sfx || [];
     this.titleMusic = opts.titleMusic ?? -1;
     this.scripts = opts.scripts || [];
+    this.anims = compileAnims(project);
     this.log = opts.log || (() => {});
     this.printBuf = "";
     this.vmOps = 0; this.vmOpsLast = 0;
@@ -121,7 +122,31 @@ export class Game {
     return { x: d.x, y: d.y, z: d.z, dx: 0, dy: 0, dz: 0, rx: d.rx, ry: d.ry, rz: d.rz, t: 0, vy: 0,
       active: !(d.flags & FLAG_DISABLED), mode: 0, inside: false,
       hidden: !!(d.flags & FLAG_HIDDEN), sinside: false, noscript: false,
-      x0: d.x, y0: d.y, z0: d.z, ox: d.x, oy: d.y, oz: d.z, pry: d.parent >= 0 ? sc.ents[d.parent].ry : 0 };
+      x0: d.x, y0: d.y, z0: d.z, ox: d.x, oy: d.y, oz: d.z, pry: d.parent >= 0 ? sc.ents[d.parent].ry : 0,
+      ax: 0, ay: 0, az: 0, arx: 0, ary: 0, arz: 0, scale: d.scale, at: 0,
+      aon: !!(d.anim && !(d.flags & FLAG_ANIM_STOP)) };
+  }
+
+  // ---- animation clips (engine.c anim_*)
+  entAnim(i) { const a = this.scene.ents[i].anim; return a && a <= this.anims.length ? this.anims[a - 1] : null; }
+
+  animApply(i) {
+    const a = this.entAnim(i), d = this.scene.ents[i], e = this.ents[i], L = a.length || 1;
+    const o = animSample(a, e.at);
+    e.ax = o.x; e.ay = o.y; e.az = o.z; e.arx = o.rx; e.ary = o.ry; e.arz = o.rz;
+    e.scale = (d.scale * o.scale) >> 12;
+    e.x += e.ax; e.y += e.ay; e.z += e.az;
+    e.rx = (e.rx + e.arx) & 4095; e.ry = (e.ry + e.ary) & 4095; e.rz = (e.rz + e.arz) & 4095;
+    if (!e.aon) return;
+    e.at++;
+    if (a.mode === 1) { if (e.at > L) { e.at = L; e.aon = false; } }
+    else if (e.at >= (a.mode === 2 ? 2 * L : L)) e.at = 0;
+  }
+
+  animPlay(i, on) {
+    if (i < 0 || i >= this.ents.length || !this.entAnim(i)) return;
+    if (on) this.ents[i].at = 0;
+    this.ents[i].aon = on;
   }
   // engine.c spawn_obj()
   spawnObj(name, x, y, z) {
@@ -260,6 +285,7 @@ export class Game {
         case A.HURT: this.hurt(); break;
         case A.CLEAR: this.clearStage(); break;
         case A.MUSIC: this.playMusic(a.a); break;
+        case A.ANIMATE: this.animPlay(a.target, true); break;
       }
     }
   }
@@ -271,10 +297,15 @@ export class Game {
       const d = sc.ents[i], e = this.ents[i];
       e.ox = e.x; e.oy = e.y; e.oz = e.z;
       if (d.behavior === B.FALLING && !e.active) {
-        if (++e.t > 180) { e.active = true; e.mode = 0; e.t = 0; e.x = e.x0; e.y = e.y0; e.z = e.z0; }
+        if (++e.t > 180) { e.active = true; e.mode = 0; e.t = 0; e.x = e.x0; e.y = e.y0; e.z = e.z0; e.ax = e.ay = e.az = 0; }
         continue;
       }
       if (!e.active) continue;
+      const animated = d.anim && i !== this.player && this.entAnim(i);
+      if (animated) {
+        e.x -= e.ax; e.y -= e.ay; e.z -= e.az;
+        e.rx = (e.rx - e.arx) & 4095; e.ry = (e.ry - e.ary) & 4095; e.rz = (e.rz - e.arz) & 4095;
+      }
       switch (d.behavior) {
         case B.SPINNER: e.ry = (e.ry + (d.p[0] || 32)) & 4095; break;
         case B.COLLECT: case B.KEY: case B.COIN:
@@ -317,6 +348,7 @@ export class Game {
           }
           break;
       }
+      if (animated) this.animApply(i);
     }
       if (this.state === ST.PLAY)
       for (let i = 0; i < this.ents.length; i++) if (this.ents[i].active) scriptCall(this, i, CB.PROCESS, 0);
@@ -668,8 +700,8 @@ export class Game {
       if (!e.active || d.mesh < 0 || d.mesh >= meshes.length || e.hidden) continue;
       const m = meshes[d.mesh];
       const dist = iabs(e.x - this.camEye[0]) + iabs(e.y - this.camEye[1]) + iabs(e.z - this.camEye[2]);
-      if (dist - ((m.radius * d.scale) >> 12) > sc.draw_dist) continue;
-      r.drawMesh(m, { ...e, scale: d.scale }, sc, m.texture >= 0 ? textures[m.texture] : null, i);
+      if (dist - ((m.radius * e.scale) >> 12) > sc.draw_dist) continue;
+      r.drawMesh(m, { ...e }, sc, m.texture >= 0 ? textures[m.texture] : null, i);
       if (d.flags & FLAG_SHADOW) this.renderShadow(r, i);
     }
     r.end(this.bg(), this.hud);

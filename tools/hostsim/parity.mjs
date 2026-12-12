@@ -58,7 +58,7 @@ const storage = { load: () => jsCard && jsCard.slice(), save: r => { jsCard = r.
 const cOut = execFileSync(bin, { input: inputs.join("\n") + "\n", maxBuffer: 1 << 28,
   env: { ...process.env, HOST_CARD: cardFile } }).toString().split("\n");
 
-const scenes = p.scenes.map(s => compileScene(s, p.meshes, sounds, p.scenes.length, compiled));
+const scenes = p.scenes.map(s => compileScene(s, p.meshes, sounds, p.scenes.length, compiled, true, p.anims || []));
 const jsOut = [];
 const g = new Game(p, scenes, 0, false, { audio: { play() {}, music() {} },
   sfx: [], scripts: compiled.map(r => prepareScript(r, r.name)), log: t => jsOut.push(t), storage });

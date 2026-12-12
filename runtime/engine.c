@@ -85,6 +85,11 @@ typedef struct {
 	int32_t x0, y0, z0;     /* home position (behaviours move around it) */
 	int32_t ox, oy, oz;     /* position at the start of the frame        */
 	int16_t pry;            /* scene tree: parent yaw last applied       */
+	int32_t ax, ay, az;     /* animation offset applied this frame       */
+	int16_t arx, ary, arz;
+	int16_t scale;          /* drawn scale (animated)                    */
+	int32_t at;             /* animation frame                           */
+	uint8_t aon;            /* animation playing                         */
 } EntState;
 
 static EntState ents[MAX_ENTS];
@@ -717,10 +722,10 @@ static void draw_scene(void) {
 		int dist = iabs(e->x - cam_eye.vx) + iabs(e->y - cam_eye.vy) + iabs(e->z - cam_eye.vz);
 		const PFMesh *m = &mesh_tab[d->mesh];
 		if (!m->verts) continue;            /* disc mode: not loaded */
-		int r = (m->radius * d->scale) >> 12;
+		int r = (m->radius * e->scale) >> 12;
 		if (dist - r > scene->draw_dist) continue;
 
-		draw_mesh(m, e, d->scale);
+		draw_mesh(m, e, e->scale);
 		if (d->flags & FLAG_SHADOW) draw_shadow(i);
 	}
 }
@@ -740,6 +745,62 @@ static void ent_reset(int i) {
 	e->sinside = 0; e->noscript = 0;
 	e->x0 = e->ox = d->x; e->y0 = e->oy = d->y; e->z0 = e->oz = d->z;
 	e->pry = d->parent >= 0 ? scene->ents[d->parent].ry : 0;
+	e->ax = e->ay = e->az = 0; e->arx = e->ary = e->arz = 0;
+	e->scale = d->scale;
+	e->at = 0;
+	e->aon = d->anim && !(d->flags & FLAG_ANIM_STOP);
+}
+
+/* ---- Animation clips --------------------------------------------------- */
+
+static const PFAnim *ent_anim(int i) {
+	int a = scene->ents[i].anim;
+	return a && a <= pf_game.nanims ? &pf_game.anims[a - 1] : 0;
+}
+
+/* Removes last frame's animation offset (before behaviours run). */
+static void anim_unapply(EntState *e) {
+	e->x -= e->ax; e->y -= e->ay; e->z -= e->az;
+	e->rx -= e->arx; e->ry -= e->ary; e->rz -= e->arz;
+}
+
+/* Works out this frame's offset, adds it, and moves the clock on. */
+static void anim_apply(int i) {
+	const PFAnim *a = ent_anim(i);
+	const PFEntityDef *d = &scene->ents[i];
+	EntState *e = &ents[i];
+	int L = a->length ? a->length : 1, t = e->at;
+	if (a->mode == ANIM_PINGPONG) t = t <= L ? t : 2 * L - t;
+	else if (t > L) t = L;
+	const PFKey *k = a->keys, *k0 = k, *k1 = k;
+	int f = 0;
+	if (a->nkeys > 1 && t > k[0].t) {
+		int j = 0;
+		while (j + 1 < a->nkeys && k[j + 1].t <= t) j++;
+		k0 = &k[j];
+		k1 = j + 1 < a->nkeys ? &k[j + 1] : k0;
+		if (k1 != k0) {
+			f = ((t - k0->t) << 12) / (k1->t - k0->t);
+			if (a->smooth) f = (((f * f) >> 12) * (3 * ONE - 2 * f)) >> 12;
+		}
+	}
+#define LERP(fld) (k0->fld + (((k1->fld - k0->fld) * f) >> 12))
+	e->ax = LERP(x); e->ay = LERP(y); e->az = LERP(z);
+	e->arx = LERP(rx); e->ary = LERP(ry); e->arz = LERP(rz);
+	e->scale = (d->scale * LERP(scale)) >> 12;
+#undef LERP
+	e->x += e->ax; e->y += e->ay; e->z += e->az;
+	e->rx += e->arx; e->ry += e->ary; e->rz += e->arz;
+	if (!e->aon) return;
+	e->at++;
+	if (a->mode == ANIM_ONCE) { if (e->at > L) { e->at = L; e->aon = 0; } }
+	else if (e->at >= (a->mode == ANIM_PINGPONG ? 2 * L : L)) e->at = 0;
+}
+
+static void anim_play(int i, int on) {
+	if (i < 0 || i >= scene->nents || !ent_anim(i)) return;
+	if (on) ents[i].at = 0;
+	ents[i].aon = on;
 }
 
 /* script spawn(): wake the first inactive object with this name at x, y, z
@@ -920,6 +981,7 @@ static void run_actions(int first, int count) {
 		case ACT_HURT:    hurt_player(); break;
 		case ACT_CLEAR:   clear_stage(); break;
 		case ACT_MUSIC:   play_music(a->a); break;
+		case ACT_ANIMATE: anim_play(a->target, 1); break;
 		}
 	}
 }
@@ -1151,11 +1213,14 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 	case 28: return save_ok;
 	case 29: return (uint32_t)a[0] < SAVE_GLOBALS ? globals[a[0]] : 0;
 	case 30: if ((uint32_t)a[0] < SAVE_GLOBALS) globals[a[0]] = a[1]; return 0;
+	case 31: anim_play(a[0], 1); return 0;
+	case 32: anim_play(a[0], 0); return 0;
+	case 33: return a[0] >= 0 && a[0] < scene->nents && ents[a[0]].aon;
 	}
 	return 0;
 }
 
-static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2 };
+static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1 };
 
 static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 	printf("script error: %s in '%s' (object %d, at %d)\n", why, s->name, ent, pc);
@@ -1274,10 +1339,12 @@ static void update_entities(void) {
 		e->ox = e->x; e->oy = e->y; e->oz = e->z;
 		if (d->behavior == BEH_FALLING && !e->active) {
 			/* respawn fallen platforms after 3 seconds */
-			if (++e->t > 180) { e->active = 1; e->mode = 0; e->t = 0; e->x = e->x0; e->y = e->y0; e->z = e->z0; }
+			if (++e->t > 180) { e->active = 1; e->mode = 0; e->t = 0; e->x = e->x0; e->y = e->y0; e->z = e->z0; e->ax = e->ay = e->az = 0; }
 			continue;
 		}
 		if (!e->active) continue;
+		const int animated = d->anim != 0 && i != player && ent_anim(i);
+		if (animated) anim_unapply(e);
 		switch (d->behavior) {
 		case BEH_SPINNER:
 			e->ry += d->p[0] ? d->p[0] : 32;
@@ -1336,6 +1403,7 @@ static void update_entities(void) {
 		default:
 			break;
 		}
+		if (animated) anim_apply(i);
 	}
 	if (state == ST_PLAY)
 		for (int i = 0; i < scene->nents; i++)

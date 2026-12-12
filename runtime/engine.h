@@ -75,6 +75,7 @@ enum {
 	ACT_HURT,         /* damage the player                                  */
 	ACT_CLEAR,        /* finish the stage                                   */
 	ACT_MUSIC,        /* play sound a as music (-1 = stop)                  */
+	ACT_ANIMATE,      /* target's animation plays from the start            */
 	ACT_COUNT
 };
 
@@ -132,6 +133,7 @@ enum {
 #define FLAG_STOMP    0x04  /* enemy can be defeated by jumping on it         */
 #define FLAG_DISABLED 0x08  /* starts inactive (enable it with an event)      */
 #define FLAG_SHADOW   0x10  /* draws a blob shadow                            */
+#define FLAG_ANIM_STOP 0x20 /* its animation waits for play_anim() / an event */
 
 typedef struct {
 	int16_t  mesh;              /* -1 = invisible trigger/collider          */
@@ -145,8 +147,29 @@ typedef struct {
 	int16_t  parent;            /* entity index, -1 = scene root            */
 	int16_t  script;            /* index into pf_game.scripts, -1 = none    */
 	int16_t  vars;              /* offset of its variables in var_init      */
-	uint8_t  depth, pad;        /* depth in the scene tree (root = 0)       */
+	uint8_t  depth;             /* depth in the scene tree (root = 0)       */
+	uint8_t  anim;              /* animation clip + 1, 0 = none             */
 } PFEntityDef;
+
+/* ---- Animation clips ---------------------------------------------------- *
+ * Keyframes are offsets from where the object is (added on top of its
+ * behaviour and scripts), in engine space: position, rotation (4096 = one
+ * turn) and scale (4096 = x1). Values between keys are interpolated.     */
+
+typedef struct {
+	uint16_t t;                 /* frame (60 per second)                    */
+	int16_t  x, y, z;
+	int16_t  rx, ry, rz;
+	int16_t  scale;
+} PFKey;
+
+enum { ANIM_LOOP = 0, ANIM_ONCE, ANIM_PINGPONG };
+
+typedef struct {
+	const PFKey *keys;          /* sorted by t, the first at t = 0          */
+	uint16_t     nkeys, length; /* length in frames (>= 1)                  */
+	uint8_t      mode, smooth;  /* ANIM_*, 1 = ease in/out between keys     */
+} PFAnim;
 
 /* ---- Scenes and the game ----------------------------------------------- */
 
@@ -197,6 +220,8 @@ typedef struct {
 	const PFScript  *scripts;
 	uint16_t         nscripts;
 	uint16_t         flags;             /* GAME_* */
+	const PFAnim    *anims;
+	uint16_t         nanims;
 } PFGame;
 
 #define GAME_PERF_METER 0x01   /* show CPU / script load in the corner */

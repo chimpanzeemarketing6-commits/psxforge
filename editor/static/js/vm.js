@@ -14,7 +14,7 @@ const OPS = ["NOP", "PUSH8", "PUSH16", "PUSH32", "POP", "DUP", "LDL", "STL", "LD
   "PRINTS", "PRINTI", "PRINTNL"];
 const O = Object.fromEntries(OPS.map((n, i) => [n, i]));
 const VM_STACK = 160, VM_FRAMES = 16, VM_BUDGET = 20000, FP = 8, COYOTE = 6;
-const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2];
+const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1];
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
 const idiv = (a, b) => Math.trunc(a / b);
 
@@ -229,6 +229,9 @@ function builtin(g, id, self, s, a) {
     case 28: return g.saveOk ? 1 : 0;
     case 29: return a[0] >>> 0 < SAVE_GLOBALS ? g.globals[a[0]] : 0;
     case 30: if (a[0] >>> 0 < SAVE_GLOBALS) g.globals[a[0]] = a[1]; return 0;
+    case 31: g.animPlay(a[0], true); return 0;
+    case 32: g.animPlay(a[0], false); return 0;
+    case 33: return a[0] >= 0 && a[0] < g.ents.length && g.ents[a[0]].aon ? 1 : 0;
   }
   return 0;
 }

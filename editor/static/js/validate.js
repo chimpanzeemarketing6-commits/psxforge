@@ -83,6 +83,8 @@ export function validateProject(p) {
       if (e.behavior === "door" && !ents.some(k => k.behavior === "key" && (k.params?.color ?? 0) === (e.params?.color ?? 0)))
         add("warn", `Door "${e.name}" needs key ${(e.params?.color ?? 0) + 1}, but no such key is in this scene.`, where(i));
       if (e.script && !scriptNames.has(e.script)) add("error", `"${e.name}" uses script "${e.script}", which doesn't exist.`, where(i));
+      if (e.anim && !(p.anims || []).some(c => c.name === e.anim)) add("warn", `"${e.name}" uses animation "${e.anim}", which doesn't exist.`, where(i));
+      if (e.anim && e.behavior === "player") add("info", `"${e.name}": the player ignores animation clips.`, where(i));
       if (e.parent && e.behavior !== "player") {
         if (!names.has(e.parent)) add("warn", `"${e.name}" has parent "${e.parent}", which isn't in this scene.`, where(i));
         else if (tree.depth[i] < 0) add("error", `"${e.name}" is inside itself (a parent loop) or nested more than 15 levels deep.`, where(i));

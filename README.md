@@ -139,7 +139,7 @@ func _on_enter(other):       # the player touched this object
 
 **Properties** (editor axes, Y up, angles in degrees): `x y z rx ry rz active visible vel_y`, plus read-only `grounded start_x start_y start_z`. **Game values:** `score coins lives keys gems time_left`, plus read-only `frame scene`.
 
-**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)`, `spawn("Name", x, y, z)`, `save_game()`, `load_game()`, `has_save()`, `get_global(i)`, `set_global(i, v)` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
+**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)`, `spawn("Name", x, y, z)`, `save_game()`, `load_game()`, `has_save()`, `get_global(i)`, `set_global(i, v)`, `play_anim(obj)`, `stop_anim(obj)`, `anim_playing(obj)` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
 
 **Limits:** each callback may run 20,000 instructions per frame, with 16 nested calls, 128 object variables and 64 locals per script, and 4,096 script variables per scene. The compiler is `exporter/psxscript.py`; run `python3 exporter/psxscript.py file.psx` to compile one from the command line.
 
@@ -177,6 +177,14 @@ A **prefab** is a saved object plus its children: a lamp post with its light, an
 ## Scene tree (parent / child)
 
 Objects can be **children** of other objects, like nodes in Godot or the Unity hierarchy. Drag an object onto another in the entity list to parent it, or onto empty space to make it top level again. You can also pick a **Parent** in the Inspector. Children follow their parent as it moves **and turns**: in the editor when you drag, nudge or rotate, and in Play mode and on the PS1 when a behaviour or script moves the parent. Ride a platform, orbit a planet, or carry a lantern. A child keeps its own behaviour or script, which moves it relative to where the parent puts it. Positions in the project stay in world space, so reparenting never moves anything. Renaming a parent updates its children, deleting one moves its children up a level, and the ▾ arrows fold branches away. The Problems panel flags parent loops and missing parents.
+
+## Animation
+
+**Animation clips** are assets, like meshes (Assets tab → **+ New animation**, or **Animation → + New animation…** on an object). A clip is a list of keyframes. Each key says how far to **move**, **turn** and **scale** the object at a given frame (60 frames a second), relative to where the object is placed. Values in between are interpolated, with **Smooth** easing in and out of each key. Playback can be **Loop**, **Once** (stops on the last key) or **Ping-pong**.
+
+Pick a clip in an object's **Animation** field. The **Timeline** slider and **▶ Preview** show it in the viewport without changing the object. One clip can drive any number of objects: bobbing pickups, swinging doors, lifts, spinning hazards. The clip's movement is added on top of the object's behaviour and scripts, so an animated moving platform still follows its path. Children follow animated parents, and the player rides animated platforms. Tick **Starts stopped** to wait for a trigger's **Animate** action, or for `play_anim(obj)` in a script. `stop_anim(obj)` pauses a clip and `anim_playing(obj)` checks whether it is running. Collision boxes don't scale with the animation.
+
+On the PS1 a clip costs 12 bytes plus 16 bytes a key, and playing it costs a few dozen instructions per object per frame.
 
 ## Building real PS1 games
 
