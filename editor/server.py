@@ -38,9 +38,11 @@ CONFIG = {"sdk": None, "target": None, "emulator": None, "toolchain": None}
 
 def set_data_dir(d):
     """Where projects/, builds/ and the settings file live."""
-    global DATA, PROJECTS, BUILDS, CONFIG_FILE
+    global DATA, PROJECTS, BUILDS, CONFIG_FILE, LIBRARY, TEMPLATES
     DATA = os.path.abspath(d)
     PROJECTS = os.path.join(DATA, "projects")
+    LIBRARY = os.path.join(DATA, "library")        # object library: one bundle .json per item
+    TEMPLATES = os.path.join(DATA, "templates")    # the user's project templates: <name>/project.json
     BUILDS = os.path.join(DATA, "builds")
     CONFIG_FILE = os.path.join(DATA, "psxforge.config.json")
 
@@ -134,6 +136,67 @@ def safe_name(name):
     if not NAME_RE.match(name):
         raise ValueError("invalid project name")
     return name
+
+
+EXAMPLES = os.path.join(ROOT, "projects")   # the example projects that ship with PSXForge
+
+
+def template_dir(kind, name):
+    return os.path.join(EXAMPLES if kind == "example" else TEMPLATES, safe_name(name))
+
+
+def list_templates():
+    out = []
+    for kind, base in (("example", EXAMPLES), ("user", TEMPLATES)):
+        if not os.path.isdir(base):
+            continue
+        for d in sorted(os.listdir(base)):
+            fn = os.path.join(base, d, "project.json")
+            if not (NAME_RE.match(d) and os.path.isfile(fn)):
+                continue
+            try:
+                with open(fn) as f:
+                    pj = json.load(f)
+            except (OSError, ValueError):
+                continue
+            out.append({"kind": kind, "name": d, "title": pj.get("title", d),
+                        "scenes": len(pj.get("scenes", [])), "scripts": len(pj.get("scripts", []))})
+    return out
+
+
+def copy_project_dir(src, dst, new_name):
+    """project.json (renamed) plus its CD audio files."""
+    with open(os.path.join(src, "project.json")) as f:
+        data = json.load(f)
+    data["name"] = new_name
+    os.makedirs(dst, exist_ok=True)
+    tmp = os.path.join(dst, "project.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, separators=(",", ":"))
+    os.replace(tmp, os.path.join(dst, "project.json"))
+    sa, da = os.path.join(src, exporter.CD_AUDIO_DIR), os.path.join(dst, exporter.CD_AUDIO_DIR)
+    if os.path.isdir(sa):
+        os.makedirs(da, exist_ok=True)
+        for fn in os.listdir(sa):
+            if AUDIO_RE.match(fn):
+                shutil.copy(os.path.join(sa, fn), os.path.join(da, fn))
+
+
+def library_list():
+    out = []
+    if os.path.isdir(LIBRARY):
+        for fn in sorted(os.listdir(LIBRARY), key=str.lower):
+            name = fn[:-5]
+            if not (fn.endswith(".json") and NAME_RE.match(name)):
+                continue
+            try:
+                with open(os.path.join(LIBRARY, fn)) as f:
+                    b = json.load(f)
+            except (OSError, ValueError):
+                continue
+            out.append({"name": name, "objects": len(b.get("ents", [])), "meshes": len(b.get("meshes", {})),
+                        "scripts": [x.get("name") for x in b.get("scripts", [])], "from": b.get("from", "")})
+    return out
 
 
 def run_build(name, project, do_build):
@@ -264,6 +327,17 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"error": "not found"}, 404)
                 with open(fn, "rb") as f:
                     return self.send_bytes(f.read(), AUDIO_TYPES[fn.rsplit(".", 1)[1]])
+            if p == "/api/library":
+                return self.send_json(library_list())
+            m = re.match(r"^/api/library/([^/]+)$", p)
+            if m:
+                fn = os.path.join(LIBRARY, safe_name(m.group(1)) + ".json")
+                if not os.path.isfile(fn):
+                    return self.send_json({"error": "not found"}, 404)
+                with open(fn) as f:
+                    return self.send_json(json.load(f))
+            if p == "/api/templates":
+                return self.send_json(list_templates())
             m = re.match(r"^/api/build/([^/]+)/log$", p)
             if m:
                 name = safe_name(m.group(1))
@@ -303,6 +377,47 @@ class Handler(SimpleHTTPRequestHandler):
                         f.write(chunk)
                         left -= len(chunk)
                 os.replace(fn + ".tmp", fn)
+                return self.send_json({"ok": True})
+            m = re.match(r"^/api/library/([^/]+?)(/delete)?$", p)
+            if m:
+                fn = os.path.join(LIBRARY, safe_name(m.group(1)) + ".json")
+                if m.group(2):
+                    if os.path.isfile(fn):
+                        os.remove(fn)
+                    return self.send_json({"ok": True})
+                data = self.read_json()
+                if not isinstance(data, dict) or not isinstance(data.get("ents"), list) or not data["ents"]:
+                    raise ValueError("a library item needs objects")
+                os.makedirs(LIBRARY, exist_ok=True)
+                with open(fn + ".tmp", "w") as f:
+                    json.dump(data, f, separators=(",", ":"))
+                os.replace(fn + ".tmp", fn)
+                return self.send_json({"ok": True})
+            m = re.match(r"^/api/template/([^/]+?)(/delete)?$", p)
+            if m:
+                dst = os.path.join(TEMPLATES, safe_name(m.group(1)))
+                if m.group(2):
+                    if os.path.isdir(dst):
+                        shutil.rmtree(dst)
+                    return self.send_json({"ok": True})
+                src = os.path.join(PROJECTS, safe_name(str(self.read_json().get("from", ""))))
+                if not os.path.isfile(os.path.join(src, "project.json")):
+                    raise ValueError("save the project first")
+                if os.path.isdir(dst):
+                    shutil.rmtree(dst)
+                copy_project_dir(src, dst, safe_name(m.group(1)))
+                return self.send_json({"ok": True})
+            m = re.match(r"^/api/project/([^/]+)/fromtemplate$", p)
+            if m:
+                data = self.read_json()
+                name = safe_name(m.group(1))
+                dst = os.path.join(PROJECTS, name)
+                if os.path.exists(os.path.join(dst, "project.json")):
+                    raise ValueError(f'a project called "{name}" already exists')
+                src = template_dir(str(data.get("kind")), str(data.get("name", "")))
+                if not os.path.isfile(os.path.join(src, "project.json")):
+                    raise ValueError("template not found")
+                copy_project_dir(src, dst, name)
                 return self.send_json({"ok": True})
             m = re.match(r"^/api/project/([^/]+)/copyaudio$", p)
             if m:

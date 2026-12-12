@@ -180,17 +180,81 @@ function starterProject(name) {
   return p;
 }
 
+function blankProject(name) {
+  const s = newScene("STAGE 1");
+  s.entities = [newEntity("Player", 0, "player", [0, 0, 0])];
+  return { name, title: name.toUpperCase().slice(0, 24), subtitle: "", lives: 3, titleBg: [10, 10, 20],
+    textures: [], meshes: [makeHero("Hero")], scenes: [s] };
+}
+// New project: blank, the starter level, a shipped example or one of the user's templates.
 async function newProject() {
-  const name = prompt("Project name (letters, numbers, - and _):", "mygame");
+  let list = [];
+  try { list = await api("/api/templates"); } catch { /* server without templates */ }
+  const names = new Set(await api("/api/projects"));
+  let pick = { kind: "starter", name: "" };
+  let base = "mygame";
+  for (let n = 2; names.has(base); n++) base = "mygame" + n;
+  const nameIn = el("input", { value: base, maxlength: 48 });
+  const box = el("div", { class: "tpls" });
+  const opt = (kind, name, title, desc, del) => {
+    const li = el("div", { class: "tpl" + (pick.kind === kind && pick.name === name ? " sel" : ""), onclick: () => { pick = { kind, name }; draw(); }, ondblclick: create },
+      el("b", {}, title), el("span", { class: "dim" }, desc), del || "");
+    return li;
+  };
+  const draw = () => {
+    box.innerHTML = "";
+    box.append(el("div", { class: "sub" }, "Start from"),
+      opt("starter", "", "Starter level", "Ground, a player and a goal flag"),
+      opt("blank", "", "Blank", "One empty stage with a player"));
+    const ex = list.filter(t => t.kind === "example" && !t.name.startsWith("zz_")), us = list.filter(t => t.kind === "user");
+    if (ex.length) box.append(el("div", { class: "sub" }, "Examples"), ...ex.map(t => opt("example", t.name, t.name, `${t.title} · ${t.scenes} scene${t.scenes === 1 ? "" : "s"}${t.scripts ? ` · ${t.scripts} scripts` : ""}`)));
+    box.append(el("div", { class: "sub" }, "Your templates"));
+    if (!us.length) box.append(el("div", { class: "dim" }, "None yet: Game settings → Save as template… adds one."));
+    for (const t of us) box.append(opt("user", t.name, t.name, `${t.title} · ${t.scenes} scene${t.scenes === 1 ? "" : "s"}`,
+      el("button", { class: "x", title: "Delete this template", onclick: async ev => {
+        ev.stopPropagation();
+        if (!confirm(`Delete the template "${t.name}"? Projects made from it stay.`)) return;
+        await api("/api/template/" + encodeURIComponent(t.name) + "/delete", {});
+        list = list.filter(x => x !== t); if (pick.name === t.name) pick = { kind: "starter", name: "" }; draw();
+      } }, "×")));
+  };
+  async function create() {
+    const name = nameIn.value.trim();
+    if (!/^[A-Za-z0-9_\- ]{1,48}$/.test(name)) return alert("Use 1–48 letters, numbers, spaces, - and _.");
+    if (names.has(name)) return alert(`There is already a project called "${name}".`);
+    if (S.dirty && !confirm("Discard unsaved changes?")) return;
+    closeModal();
+    if (pick.kind === "starter" || pick.kind === "blank") {
+      S.project = pick.kind === "blank" ? blankProject(name) : starterProject(name);
+      S.name = name; S.scene = 0; S.sel = { kind: "game", idx: -1 }; S.undo = []; S.redo = [];
+      S.assetsVersion++; resetScriptUI();
+      await saveProject();
+      await refreshProjectList();
+      frameScene(); refreshUI();
+    } else {
+      try { await api("/api/project/" + encodeURIComponent(name) + "/fromtemplate", pick); } catch (e) { return alert("Couldn't create the project: " + e.message); }
+      S.dirty = false;
+      await refreshProjectList();
+      await openProject(name);
+      toast(`Created "${name}" from ${pick.name}`);
+    }
+  }
+  draw();
+  showModal(el("h3", {}, "New project"), field("Name", nameIn), box,
+    el("div", { class: "row" }, el("button", { class: "primary", onclick: create }, "Create")));
+  nameIn.focus(); nameIn.select();
+  nameIn.onkeydown = ev => { if (ev.key === "Enter") create(); };
+}
+async function saveAsTemplate() {
+  let list = [];
+  try { list = await api("/api/templates"); } catch { /* none */ }
+  const name = (prompt("Template name (letters, numbers, - and _):", S.name) || "").trim();
   if (!name) return;
   if (!/^[A-Za-z0-9_\- ]{1,48}$/.test(name)) return alert("Invalid name");
-  if (S.dirty && !confirm("Discard unsaved changes?")) return;
-  S.project = starterProject(name);
-  S.name = name; S.scene = 0; S.sel = { kind: "game", idx: -1 }; S.undo = []; S.redo = [];
-  S.assetsVersion++; resetScriptUI();
+  if (list.some(t => t.kind === "user" && t.name === name) && !confirm(`Replace the template "${name}"?`)) return;
   await saveProject();
-  await refreshProjectList();
-  frameScene(); refreshUI();
+  await api("/api/template/" + encodeURIComponent(name), { from: S.name });
+  toast(`Saved template "${name}": New → Your templates`);
 }
 
 // --------------------------------------------------------------- compiling --
@@ -1218,7 +1282,8 @@ function renderInspector() {
       sfxTable,
       el("div", { class: "help" }, "Scenes play in order. Reaching the goal of the last scene wins the game. ",
         "The built disc boots to a title screen; press START."),
-      el("div", { class: "row" }, el("button", { onclick: () => startPlay(true) }, "Play from title screen")),
+      el("div", { class: "row" }, el("button", { onclick: () => startPlay(true) }, "Play from title screen"),
+        el("button", { onclick: saveAsTemplate, title: "Start new projects from a copy of this one (New → your templates)" }, "Save as template…")),
     );
   } else {
     const s = scene(), cam = s.camera || (s.camera = {});
@@ -1513,50 +1578,100 @@ function moveScene(d) {
 }
 
 // ------------------------------------------------------------- QoL tools --
-// Clipboard carries the referenced meshes/textures so pasting works across
-// scenes and even across projects.
-function copySelection() {
-  const sel = selEnts();
-  if (!sel.length) return false;
-  const p = S.project, ents = sel.map(i => JSON.parse(JSON.stringify(scene().entities[i])));
-  const meshes = {}, textures = {};
-  for (const e of ents) if (e.mesh >= 0 && p.meshes[e.mesh]) {
-    const m = p.meshes[e.mesh];
-    meshes[e.mesh] = m;
-    if (m.texture >= 0 && p.textures[m.texture]) textures[m.texture] = p.textures[m.texture];
+// A bundle is a group of entities plus everything they use: meshes, textures,
+// scripts, animation clips and sounds. Copy/paste (also between projects) and
+// the object library both carry bundles, so a pasted object keeps working.
+function makeBundle(idxs) {
+  const p = S.project, ents = idxs.map(i => JSON.parse(JSON.stringify(scene().entities[i])));
+  const meshes = {}, textures = {}, scripts = [], anims = [], sounds = [];
+  const all = resolveSounds(p).sounds;
+  const addSound = name => {
+    const snd = all.find(x => x.name === name);
+    if (!snd || snd.kind === "cdda" || sounds.some(x => x.name === name)) return;
+    sounds.push(JSON.parse(JSON.stringify(snd)));
+    if (snd.kind === "song") for (const t of snd.tracks || []) addSound(t.instrument);
+  };
+  const addAnim = name => {
+    const a = (p.anims || []).find(x => x.name === name);
+    if (a && !anims.some(x => x.name === name)) anims.push(JSON.parse(JSON.stringify(a)));
+  };
+  for (const e of ents) {
+    if (e.mesh >= 0 && p.meshes[e.mesh]) {
+      const m = p.meshes[e.mesh];
+      meshes[e.mesh] = m;
+      if (m.texture >= 0 && p.textures[m.texture]) textures[m.texture] = p.textures[m.texture];
+    }
+    const sc = e.script && scriptByName(e.script);
+    if (sc && !scripts.some(x => x.name === sc.name)) scripts.push({ name: sc.name, source: sc.source || "" });
+    if (e.anim) addAnim(e.anim);
+    if (e.behavior === "part") for (const k of ["idle", "move", "air"]) if (e.params?.[k]) addAnim(e.params[k]);
+    for (const a of e.actions || []) if (a.sound) addSound(a.sound);
   }
-  const clip = { ents, meshes, textures };
-  localStorage.setItem("psxforge.clipboard", JSON.stringify(clip));
-  toast(`Copied ${ents.length} entit${ents.length === 1 ? "y" : "ies"}`);
-  return true;
+  // sounds a script names in a string: play_sound("coin"), music("theme")
+  for (const sc of scripts) for (const m of sc.source.matchAll(/"([^"\n]*)"/g)) addSound(m[1]);
+  return { ents, meshes, textures, scripts, anims, sounds };
 }
-function pasteClipboard() {
-  const clip = JSON.parse(localStorage.getItem("psxforge.clipboard") || "null");
-  if (!clip?.ents?.length) return toast("Clipboard is empty");
+// Insert a bundle into the current scene, centred on the view. Returns notes
+// about anything that had to be renamed or left out.
+function insertBundle(b, what = "Pasted") {
+  if (!b?.ents?.length) return toast("Nothing to insert");
+  const ents = scene().entities;
+  if (ents.length + b.ents.length > 256) return toast("Too many objects in this scene (max 256).");
+  const notes = [];
+  let addedScripts = false;
   mutate(() => {
     const p = S.project, texMap = {}, meshMap = {};
-    const sameMesh = (a, b) => a.name === b.name && a.verts.length === b.verts.length && a.faces.length === b.faces.length;
-    for (const [ti, t] of Object.entries(clip.textures)) {
+    const sameMesh = (a, m) => a.name === m.name && a.verts.length === m.verts.length && a.faces.length === m.faces.length;
+    for (const [ti, t] of Object.entries(b.textures || {})) {
       let j = p.textures.findIndex(x => x.name === t.name && x.w === t.w && x.h === t.h);
       if (j < 0 && p.textures.length < 10) { p.textures.push(t); j = p.textures.length - 1; }
+      if (j < 0) notes.push(`texture "${t.name}" left out (10 textures max)`);
       texMap[ti] = j;
     }
-    for (const [mi, m] of Object.entries(clip.meshes)) {
+    for (const [mi, m] of Object.entries(b.meshes || {})) {
       let j = p.meshes.findIndex(x => sameMesh(x, m));
       if (j < 0) { p.meshes.push({ ...m, texture: m.texture >= 0 ? texMap[m.texture] ?? -1 : -1 }); j = p.meshes.length - 1; }
       meshMap[mi] = j;
     }
+    // scripts and clips: reuse an identical one, rename on a clash
+    const scriptMap = new Map(), animMap = new Map();
+    for (const sc of b.scripts || []) {
+      const have = scriptByName(sc.name);
+      if (have && (have.source || "") === sc.source) { scriptMap.set(sc.name, sc.name); continue; }
+      let name = sc.name;
+      for (let n = 2; scriptByName(name); n++) name = `${sc.name}_${n}`;
+      if (name !== sc.name) notes.push(`script "${sc.name}" added as "${name}" (this project has a different one)`);
+      (p.scripts ||= []).push({ name, source: sc.source });
+      scriptMap.set(sc.name, name); addedScripts = true;
+    }
+    const clipKey = a => JSON.stringify({ ...a, name: "" });
+    for (const a of b.anims || []) {
+      const list = (p.anims ||= []), have = list.find(x => x.name === a.name);
+      if (have && clipKey(have) === clipKey(a)) { animMap.set(a.name, a.name); continue; }
+      let name = a.name;
+      for (let n = 2; list.some(x => x.name === name); n++) name = `${a.name} ${n}`;
+      if (name !== a.name) notes.push(`clip "${a.name}" added as "${name}"`);
+      list.push({ ...JSON.parse(JSON.stringify(a)), name });
+      animMap.set(a.name, name);
+    }
+    // sounds: keep this project's sound of the same name (scripts name them in strings)
+    const own = resolveSounds(p).sounds;
+    const missing = (b.sounds || []).filter(snd => !own.some(x => x.name === snd.name));
+    if (missing.length) ownSounds().push(...missing.map(x => JSON.parse(JSON.stringify(x))));
     // Keep the group's layout, centred on the camera target.
-    const c = [0, 2].map(k => clip.ents.reduce((a, e) => a + e.pos[k], 0) / clip.ents.length);
+    const c = [0, 2].map(k => b.ents.reduce((a, e) => a + e.pos[k], 0) / b.ents.length);
     const t = fromEngine(S.cam.target);
     const off = [snapV(t[0] - c[0]), 0, snapV(t[2] - c[1])];
-    const ents = scene().entities, first = ents.length;
+    const first = ents.length;
     const hasPlayer = ents.some(e => e.behavior === "player");
-    const oldNames = clip.ents.map(e => e.name);
-    for (const e0 of clip.ents) {
+    const oldNames = b.ents.map(e => e.name);
+    for (const e0 of b.ents) {
       const e = JSON.parse(JSON.stringify(e0));
-      if (e.behavior === "player" && hasPlayer) { e.behavior = "static"; e.params = {}; }
+      if (e.behavior === "player" && hasPlayer) { e.behavior = "static"; e.params = {}; notes.push(`"${e.name}" became a static object (the scene already has a player)`); }
       e.mesh = e.mesh >= 0 ? meshMap[e.mesh] ?? -1 : -1;
+      if (e.script) e.script = scriptMap.get(e.script) ?? e.script;
+      if (e.anim) e.anim = animMap.get(e.anim) ?? e.anim;
+      if (e.behavior === "part") for (const k of ["idle", "move", "air"]) if (e.params?.[k]) e.params[k] = animMap.get(e.params[k]) ?? e.params[k];
       e.pos = e.pos.map((v, k) => v + off[k]);
       if (ents.some(x => x.name === e.name)) e.name = uniqueName(e.name);
       ents.push(e);
@@ -1564,9 +1679,24 @@ function pasteClipboard() {
     relinkCopies(oldNames, ents.slice(first));
     retagCopies(ents.slice(first));
     S.sel = { kind: "entity", idx: first };
-    S.multi = new Set(clip.ents.map((_, k) => first + k).slice(1));
+    S.multi = new Set(b.ents.map((_, k) => first + k).slice(1));
   }, { assets: true });
-  toast(`Pasted ${clip.ents.length} at the view centre`);
+  if (addedScripts) scheduleScriptCompile(0);
+  toast(`${what} ${b.ents.length} object${b.ents.length === 1 ? "" : "s"} at the view centre` + (notes.length ? ": " + notes.join("; ") : ""), notes.length ? 6000 : 2200);
+  return notes;
+}
+function copySelection() {
+  const sel = selEnts();
+  if (!sel.length) return false;
+  const b = makeBundle(sel);
+  localStorage.setItem("psxforge.clipboard", JSON.stringify(b));
+  toast(`Copied ${b.ents.length} entit${b.ents.length === 1 ? "y" : "ies"}`);
+  return true;
+}
+function pasteClipboard() {
+  const clip = JSON.parse(localStorage.getItem("psxforge.clipboard") || "null");
+  if (!clip?.ents?.length) return toast("Clipboard is empty");
+  insertBundle(clip, "Pasted");
 }
 function rotateSelection(deg) {
   const sel = selEnts();
@@ -1767,7 +1897,8 @@ function retagCopies(list) {
 }
 function prefabSection(e, idx) {
   if (!e.prefab) return el("div", {},
-    el("div", { class: "row" }, el("button", { onclick: () => savePrefab(idx), title: "Save this object and its children as a reusable prefab" }, "Save as prefab")));
+    el("div", { class: "row" }, el("button", { onclick: () => savePrefab(idx), title: "Save this object and its children as a reusable prefab" }, "Save as prefab"),
+      el("button", { onclick: addToLibrary, title: "Keep a copy (with children, meshes, scripts and sounds) for any project: Assets tab → Object library" }, "Add to library")));
   const pf = prefabByName(e.prefab.name), ents = scene().entities;
   const n = allInstances(e.prefab.name).length;
   return el("div", { class: "prefabBox" },
@@ -1792,6 +1923,44 @@ function renderPrefabList() {
       el("span", { class: "tag" }, `${pf.entities.length} obj · ${n} placed`),
       el("button", { class: "x", title: "Delete prefab", onclick: ev => { ev.stopPropagation(); deletePrefab(pf.name); } }, "×")));
   }
+}
+
+// ------------------------------------------------------- object library --
+// Bundles (see makeBundle) kept by the server in the data folder's library/,
+// shared by all projects.
+async function renderLibrary() {
+  const ul = $("#libraryList");
+  if (!ul) return;
+  let items;
+  try { items = await api("/api/library"); } catch { ul.innerHTML = ""; ul.append(el("li", { class: "empty" }, "The library needs the editor's server.")); return; }
+  ul.innerHTML = "";
+  if (!items.length) ul.append(el("li", { class: "empty" }, "Select objects, then + Add selection to library. Items can be placed in any project."));
+  for (const it of items) ul.append(el("li", { title: `Click to place at the view centre${it.from ? ` · from ${it.from}` : ""}${it.scripts.length ? ` · scripts: ${it.scripts.join(", ")}` : ""}`,
+    onclick: async () => { try { insertBundle(await api("/api/library/" + encodeURIComponent(it.name)), "Placed"); } catch (e) { toast("Couldn't load: " + e.message); } } },
+    el("span", { class: "pfx" }, "▣"), it.name,
+    el("span", { class: "tag" }, `${it.objects} obj${it.scripts.length ? ` · ${it.scripts.length} script${it.scripts.length > 1 ? "s" : ""}` : ""}`),
+    el("button", { class: "x", title: "Delete from the library", onclick: async ev => {
+      ev.stopPropagation();
+      if (!confirm(`Delete "${it.name}" from the library?`)) return;
+      await api("/api/library/" + encodeURIComponent(it.name) + "/delete", {}); renderLibrary();
+    } }, "×")));
+}
+async function addToLibrary() {
+  const sel = selEnts();
+  if (!sel.length) return toast("Select the objects to add first.");
+  const idxs = withChildren(sel), first = scene().entities[sel[0]];
+  let items = [];
+  try { items = await api("/api/library"); } catch (e) { return toast("The library needs the editor's server."); }
+  const name = (prompt(`Library name for ${idxs.length} object${idxs.length === 1 ? "" : "s"}:`, first.name.replace(/ \d+$/, "")) || "").trim();
+  if (!name) return;
+  if (!/^[A-Za-z0-9_\- ]{1,48}$/.test(name)) return alert("Use 1–48 letters, numbers, spaces, - and _.");
+  if (items.some(x => x.name === name) && !confirm(`Replace "${name}" in the library?`)) return;
+  const b = makeBundle(idxs);
+  b.from = S.name;
+  for (const e of b.ents) delete e.prefab;   // prefabs belong to one project
+  await api("/api/library/" + encodeURIComponent(name), b);
+  toast(`Added "${name}" to the library (Assets tab)`);
+  renderLibrary();
 }
 
 function toggleFlag(flag) {
@@ -2053,6 +2222,7 @@ function gotoProblem(pr) {
 function switchTab(name) {
   $$(".tabs button").forEach(x => x.classList.toggle("active", x.dataset.tab === name));
   $$(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + name));
+  if (name === "assets") renderLibrary();
 }
 
 // Project files
@@ -2701,10 +2871,7 @@ function consoleClear() {
 
 // ------------------------------------------------------------------ wiring --
 function wire() {
-  $$(".tabs button").forEach(b => b.onclick = () => {
-    $$(".tabs button").forEach(x => x.classList.toggle("active", x === b));
-    $$(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + b.dataset.tab));
-  });
+  $$(".tabs button").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
   $("#btnNew").onclick = newProject;
   $("#btnSave").onclick = saveProject;
   $("#btnUndo").onclick = undo;
@@ -2728,6 +2895,7 @@ function wire() {
   };
   $("#btnCloseProblems").onclick = () => { $("#problemsPanel").hidden = true; layoutViewport(); };
   $("#entityFilter").oninput = () => refreshUI();
+  $("#btnAddLibrary").onclick = addToLibrary;
   $("#btnCleanAssets").onclick = () => {
     const before = [S.project.meshes.length, S.project.textures.length];
     let removed;

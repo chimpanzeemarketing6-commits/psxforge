@@ -8,3 +8,5 @@ psxforge.config.json
 dist/PSXForge*
 .webview/
 psxforge.log
+/library/
+/templates/

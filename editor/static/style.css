@@ -253,3 +253,10 @@ button.wide { width: 100%; }
 #dbgBody .err { color: #ff8a8a; }
 #dbgBody input { width: 100%; box-sizing: border-box; font: inherit; }
 #dbgBody .x { margin-left: 6px; cursor: pointer; color: var(--dim); }
+
+/* new-project templates */
+.tpls { max-height: 52vh; overflow: auto; margin: 6px 0; min-width: 420px; }
+.tpl { display: flex; gap: 10px; align-items: baseline; padding: 6px 8px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; }
+.tpl:hover { background: #ffffff0d; } .tpl.sel { border-color: var(--accent); background: #ffffff10; }
+.tpl .dim { flex: 1; font-size: 12px; } .tpl .x { padding: 0 6px; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }

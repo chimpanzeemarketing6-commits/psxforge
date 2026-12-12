@@ -55,7 +55,7 @@ Press **?** or **F1** in the editor for the full shortcut list.
 - **Gizmos:** **W** shows move arrows, **E** rotate rings and **T** scale handles on the selection (buttons for these sit at the top of the viewport). Drag an arrow or ring to move, turn or scale along one axis, and the children come along. Each drag is one undo step.
 - **Precise placement:** arrow keys and PgUp/PgDn nudge by the snap size (Shift = ×4). Set the snap size in the status bar. **R** rotates 90°; a group turns around the last-clicked entity.
 - **End** drops the selection onto the surface below. The multi-select inspector can also align entities on X, Y or Z, or set mesh, behaviour, scale and Solid for all of them at once.
-- **Clipboard:** Ctrl+C / X / V copy, cut and paste entities. The meshes and textures they use come with them, so you can paste between scenes and between projects.
+- **Clipboard:** Ctrl+C / X / V copy, cut and paste entities. The meshes, textures, scripts, animation clips and sounds they use come with them, so you can paste between scenes and between projects. A script or clip the other project already has under the same name is reused if it's identical and added under a new name (`turret_2`) if it isn't; the toast says what changed.
 - **Prefabs:** select an object and click **Save as prefab** in the Inspector. It and its children become a reusable prefab, listed on the Assets tab; click one there to place a copy. See [Prefabs](#prefabs).
 - **Hide and lock:** **H** hides entities in the editor only, and Alt+H shows them all. **L** locks entities so clicks go through them. Both are also icons in the entity list. The filter box searches by name or behaviour; press Esc to clear it.
 - **Camera:** 1 / 3 / 7 switch to front, side and top views (add Ctrl for the opposite side). F focuses the selection and Home frames the whole scene.
@@ -177,6 +177,11 @@ The PS1 has 2 MB of RAM. About 1.9 MB of it is left for the game once the BIOS a
 
 By default everything is compiled into the program. Ticking **Load data from CD** in Game settings puts textures, sounds and level meshes in a `GAME.DAT` file on the disc instead. At boot, textures and sounds stream straight into video and sound memory, and each level's meshes load from the CD when the level starts, so only one level's geometry is in RAM at a time. Big multi-level games need this. The memory meter tells you when turning it on would help and how much it would free. Play mode is the same either way.
 
+## Object library and project templates
+
+- **Object library** (Assets tab): select objects and press **+ Add selection to library** (or **Add to library** in the Inspector). The objects, their children and everything they use are kept in the `library/` folder next to your projects, so any project can place them: click an item to put a copy at the view centre. It works like the clipboard, but lasts.
+- **New** offers a **Starter level** (ground, player and goal), a **Blank** stage, the **examples** that ship with PSXForge, and **your templates**. **Game settings → Save as template…** saves the current project, CD audio included, as a template in `templates/`.
+
 ## Prefabs
 
 A **prefab** is a saved object plus its children: a lamp post with its light, an enemy with its shield, a planet with its moons. It works like a prefab in Unity or a saved scene in Godot.
@@ -294,7 +299,8 @@ tools/hostsim/          runs engine.c on a PC for parity tests against Play mode
 tools/emutest/          boots a built disc in PCSX-Redux and saves screenshots
 runtime/engine.c/.h     the PS1 engine: GTE transform, lighting and fog, GPU ordering tables, SPU audio, pad input,
                         physics, behaviours, trigger actions, script VM, scene tree, HUD, pause menu, game states
-projects/<name>/        saved projects (project.json)
+projects/<name>/        saved projects (project.json, cdaudio/)
+library/, templates/    object library items and your project templates
 builds/<name>/          generated C projects and build output
 ```
 
