@@ -43,12 +43,25 @@ while (inputs.length < +nframes) {
   inputs.push(cur);
 }
 
-const cOut = execFileSync(bin, { input: inputs.join("\n") + "\n", maxBuffer: 1 << 28 }).toString().split("\n");
+// memory card: $PARITY_CARD names a card file both sides start from (made if
+// missing). The C run writes it; game.js gets a copy of how it was before.
+const SAVE_INTS = 37;
+const cardFile = process.env.PARITY_CARD || path.join(fs.mkdtempSync("/tmp/pfcard"), "card.mcd");
+const decodeCard = buf => {
+  if (!buf || buf.length < 256 + SAVE_INTS * 4 || buf[0] !== 0x53 || buf[1] !== 0x43) return null;
+  return Array.from({ length: SAVE_INTS }, (_, k) => buf.readInt32LE(256 + k * 4));
+};
+const cardBefore = fs.existsSync(cardFile) ? fs.readFileSync(cardFile) : null;
+let jsCard = decodeCard(cardBefore), jsWrites = 0;
+const storage = { load: () => jsCard && jsCard.slice(), save: r => { jsCard = r.slice(); jsWrites++; return true; } };
+
+const cOut = execFileSync(bin, { input: inputs.join("\n") + "\n", maxBuffer: 1 << 28,
+  env: { ...process.env, HOST_CARD: cardFile } }).toString().split("\n");
 
 const scenes = p.scenes.map(s => compileScene(s, p.meshes, sounds, p.scenes.length, compiled));
 const jsOut = [];
 const g = new Game(p, scenes, 0, false, { audio: { play() {}, music() {} },
-  sfx: [], scripts: compiled.map(r => prepareScript(r, r.name)), log: t => jsOut.push(t) });
+  sfx: [], scripts: compiled.map(r => prepareScript(r, r.name)), log: t => jsOut.push(t), storage });
 for (const m of inputs) {
   const inp = { stickX: 0, stickY: 0 };
   for (const k in BITS) inp[k] = !!(m & BITS[k]);
@@ -70,4 +83,10 @@ for (let i = 0; i < Math.max(c.length, j.length); i++) {
   }
   process.exit(1);
 }
+const cCard = decodeCard(fs.existsSync(cardFile) ? fs.readFileSync(cardFile) : null);
+if (JSON.stringify(cCard) !== JSON.stringify(jsCard)) {
+  console.log(`MISMATCH in the saved game:\n  C : ${cCard}\n  JS: ${jsCard}`);
+  process.exit(1);
+}
+if (jsWrites || cCard) console.log(`card: ${jsWrites} saves this run, record ${cCard ? cCard.slice(1, 5).join(",") + " g0=" + cCard[5] : "none"}`);
 console.log(`parity OK: ${inputs.length} frames, ${c.filter(l => l.startsWith("F ")).length} states identical${diffs ? `, ${diffs} HUD differences` : ""}`);

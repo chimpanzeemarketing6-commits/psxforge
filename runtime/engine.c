@@ -437,9 +437,12 @@ static void upload_textures(void) {
 /* ---- Input -------------------------------------------------------------- */
 
 static void input_init(void) {
+	int card = pf_game.flags & GAME_SAVES;
+	if (card) InitCARD(1);          /* 1 = keep the BIOS pad driver running too */
 	InitPAD(pad_buff[0], 34, pad_buff[1], 34);
 	StartPAD();
-	ChangeClearPAD(0);
+	if (card) { StartCARD(); _bu_init(); }
+	ChangeClearPAD(0);              /* after StartCARD(), which turns it back on */
 }
 
 static void input_poll(void) {
@@ -809,6 +812,63 @@ static void respawn(void) {
 	fade = 255;
 }
 
+/* ---- memory card ----------------------------------------------------- *
+ * The save record lives in RAM (save_rec / save_ok) and is read from the
+ * card when the title screen opens. BIOS file calls block while the card
+ * works (about a second for a write on hardware). */
+#define CARD_FREAD     0x1
+#define CARD_FWRITE    0x2
+#define CARD_FCREATE   0x200
+#define CARD_BLOCKS(n) ((n) << 16)
+#define CARD_BYTES     512             /* header 256 + record, 128-byte frames */
+
+static uint32_t card_buf[CARD_BYTES / 4];
+static int32_t globals[SAVE_GLOBALS];
+static int32_t save_rec[SAVE_INTS];
+static int save_ok, title_sel;
+
+static void card_read_save(void) {
+	save_ok = 0;
+	if (!(pf_game.flags & GAME_SAVES)) return;
+	int fd = open(pf_save_name, CARD_FREAD);
+	if (fd < 0) return;
+	int n = read(fd, card_buf, CARD_BYTES);
+	close(fd);
+	const uint8_t *b = (const uint8_t *)card_buf;
+	if (n != CARD_BYTES || b[0] != 'S' || b[1] != 'C') return;
+	memcpy(save_rec, b + 256, sizeof save_rec);
+	if (save_rec[0] != SAVE_MAGIC || save_rec[1] < 0 || save_rec[1] >= pf_game.nscenes) return;
+	save_ok = 1;
+}
+
+/* Saves progress as "at the start of scene `scene_no`". 1 if the card took it. */
+static int card_write_save(int scene_no) {
+	if (!(pf_game.flags & GAME_SAVES)) return 0;
+	save_rec[0] = SAVE_MAGIC; save_rec[1] = scene_no;
+	save_rec[2] = lives; save_rec[3] = coins; save_rec[4] = score;
+	memcpy(save_rec + 5, globals, sizeof globals);
+	save_ok = 1;
+	uint8_t *b = (uint8_t *)card_buf;
+	memset(b, 0, CARD_BYTES);
+	memcpy(b, pf_save_head, 256);
+	memcpy(b + 256, save_rec, sizeof save_rec);
+	int fd = open(pf_save_name, CARD_FWRITE);
+	if (fd < 0) {
+		fd = open(pf_save_name, CARD_FCREATE | CARD_BLOCKS(1));
+		if (fd >= 0) close(fd);
+		fd = open(pf_save_name, CARD_FWRITE);
+	}
+	if (fd < 0) return 0;
+	int n = write(fd, b, CARD_BYTES);
+	close(fd);
+	return n == CARD_BYTES;
+}
+
+static void apply_save(void) {
+	lives = save_rec[2]; coins = save_rec[3]; score = save_rec[4];
+	memcpy(globals, save_rec + 5, sizeof globals);
+}
+
 static void hurt_player(void) {
 	if (state != ST_PLAY) return;
 	sfx(SFX_HURT);
@@ -1082,11 +1142,20 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 	case 25:
 		if (a[0] < 0 || a[0] >= s->nstrings) return -1;
 		return spawn_obj(s->strings[a[0]], a[1], -a[2], -a[3]);
+	case 26: return card_write_save(scene_idx);
+	case 27:
+		if (!save_ok) return 0;
+		apply_save();
+		pending_scene = save_rec[1];
+		return 1;
+	case 28: return save_ok;
+	case 29: return (uint32_t)a[0] < SAVE_GLOBALS ? globals[a[0]] : 0;
+	case 30: if ((uint32_t)a[0] < SAVE_GLOBALS) globals[a[0]] = a[1]; return 0;
 	}
 	return 0;
 }
 
-static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4 };
+static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2 };
 
 static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 	printf("script error: %s in '%s' (object %d, at %d)\n", why, s->name, ent, pc);
@@ -1487,12 +1556,22 @@ static void snap_camera(void) {
 static void start_game(void) {
 	lives = pf_game.lives ? pf_game.lives : 3;
 	coins = score = 0;
+	memset(globals, 0, sizeof globals);
 	scene_load(0);
 	snap_camera();
 	state = ST_PLAY;
 }
 
+static void continue_game(void) {
+	apply_save();
+	scene_load(save_rec[1]);
+	snap_camera();
+	state = ST_PLAY;
+}
+
 static void go_title(void) {
+	card_read_save();
+	title_sel = save_ok;
 	scene_load(0);
 	snap_camera();
 	play_music(pf_game.title_music);
@@ -1547,8 +1626,18 @@ int main(void) {
 			set_clear_color(pf_game.title_bg);
 			text_c(72, pf_game.title);
 			text_c(96, pf_game.subtitle);
-			if ((frame >> 5) & 1) text_c(160, "PRESS START");
 			if (disc_err) text_c(200, "CD READ ERROR: GAME.DAT");
+			if ((pf_game.flags & GAME_CONTINUE) && save_ok) {
+				static const char *items[2] = { "NEW GAME", "CONTINUE" };
+				for (int k = 0; k < 2; k++) text(116, 152 + k * 12, "%s %s", k == title_sel ? ">" : " ", items[k]);
+				if (PRESSED(PAD_UP) || PRESSED(PAD_DOWN)) { title_sel ^= 1; sfx(SFX_SELECT); }
+				if (PRESSED(PAD_START) || PRESSED(PAD_CROSS)) {
+					sfx(SFX_SELECT);
+					if (title_sel) continue_game(); else start_game();
+				}
+				break;
+			}
+			if ((frame >> 5) & 1) text_c(160, "PRESS START");
 			if (PRESSED(PAD_START) || PRESSED(PAD_CROSS)) { sfx(SFX_SELECT); start_game(); }
 			break;
 
@@ -1604,6 +1693,7 @@ int main(void) {
 				if (scene_idx + 1 >= pf_game.nscenes) {
 					state = ST_WIN; state_timer = 0; fade = 0;
 				} else {
+					if (pf_game.flags & GAME_AUTOSAVE) card_write_save(scene_idx + 1);
 					scene_load(scene_idx + 1);
 					snap_camera();
 					state = ST_PLAY;

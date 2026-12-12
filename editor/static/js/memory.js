@@ -6,6 +6,7 @@
 // from CD" mode the texture, sound and mesh arrays live in GAME.DAT and only
 // one load buffer (the biggest level's meshes) is in RAM.
 // After a build, the exporter reports the exact figure from the .elf.
+import { usesCard } from "./game.js";
 import { compileScene, expandPools } from "./compile.js";
 import { resolveSounds, soundBytes, SPU_RAM } from "./audio.js";
 
@@ -17,7 +18,7 @@ export const RAM_USABLE = RAM_TOTAL - RAM_KERNEL - RAM_STACK;
 // engine.c + libpsn00b code, plus the engine's static buffers (2 x 96 KB
 // drawing packets, 2 x 8 KB ordering tables, script variables, entity state).
 // Measured: demo.elf text+data+bss minus scene_data.o.
-export const ENGINE_BYTES = 313616;
+export const ENGINE_BYTES = 316072;
 export const VRAM_TOTAL = 1024 * KB;
 const VRAM_FRAMEBUFFERS = 2 * 320 * 240 * 2;  // double-buffered 320x240, 16-bit
 const VRAM_FONT = 4 * 128 * 2 + 256 * 2;      // debug font (FntLoad) + its CLUT, approx.
@@ -38,7 +39,8 @@ export function memoryEstimate(project, scripts = []) {
   const meshes = project.meshes || [], textures = project.textures || [], disc = !!project.discData;
   const { sounds } = resolveSounds(project);
   const sndBytes = sounds.map(s => { try { return soundBytes(s); } catch { return 0; } });
-  const parts = { engine: ENGINE_BYTES, meshes: 0, textures: 0, sounds: 0, scenes: 0, scripts: 0, buffer: 0 };
+  // + the memory card header and save file name (empty when the card isn't used)
+  const parts = { engine: ENGINE_BYTES + 256 + (usesCard(project) ? 28 : 4), meshes: 0, textures: 0, sounds: 0, scenes: 0, scripts: 0, buffer: 0 };
 
   // asset tables are always there; the arrays only when the data is in the program
   parts.meshes += SZ.mesh * meshes.length;

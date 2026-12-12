@@ -10,6 +10,7 @@
 #define main pf_engine_main
 #include "../../runtime/engine.c"
 #undef main
+#include <stdlib.h>
 
 uint8_t hw_fake[0x10000];
 static long vm_ops_total;
@@ -169,12 +170,47 @@ int VSync(int mode) {
 	return 0;
 }
 
+/* memory card: one save file per run, kept in $HOST_CARD (no card if unset) */
+static int card_inited, card_writes;
+static FILE *card_fp;
+#undef open
+#undef read
+#undef write
+#undef close
+void InitCARD(int pad_enable) { (void)pad_enable; card_inited |= 1; }
+void StartCARD(void) { card_inited |= 2; }
+void _bu_init(void) { card_inited |= 4; }
+int card_open(const char *path, int mode) {
+	const char *f = getenv("HOST_CARD");
+	if (!f || card_inited != 7 || strncmp(path, "bu00:B", 6) || card_fp) return -1;
+	if (mode & 0x200) {                       /* FCREATE: a blank 8 KB block */
+		FILE *t = fopen(f, "rb");
+		if (t) { fclose(t); return -1; }      /* already exists */
+		t = fopen(f, "wb");
+		static const uint8_t zero[8192];
+		fwrite(zero, 1, sizeof zero, t);
+		fclose(t);
+		card_fp = fopen(f, "rb");
+		return card_fp ? 3 : -1;
+	}
+	card_fp = fopen(f, (mode & 2) ? "r+b" : "rb");
+	return card_fp ? 3 : -1;
+}
+int card_read(int fd, void *buf, size_t len) { return fd == 3 && card_fp ? (int)fread(buf, 1, len, card_fp) : -1; }
+int card_write(int fd, const void *buf, size_t len) {
+	if (fd != 3 || !card_fp || (len & 127)) return -1;
+	card_writes++;
+	return (int)fwrite(buf, 1, len, card_fp);
+}
+int card_close(int fd) { if (fd == 3 && card_fp) { fclose(card_fp); card_fp = 0; } return 0; }
+
 static void dump_spu(void) {
 	for (int i = 0; i < pf_game.nsounds && i < MAX_SOUNDS; i++) {
 		uint32_t a = snd_addr[i], n = (pf_game.sounds[i].size + 63) & ~63u;
 		fprintf(stderr, "SPU %d @%x %u %08x\n", i, a, n, a ? fnv(2166136261u, spu_ram + a, n) : 0);
 	}
 	fprintf(stderr, "CD reads %d\n", cd_reads);
+	fprintf(stderr, "card writes %d\n", card_writes);
 }
 
 int main(void) {

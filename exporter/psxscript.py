@@ -86,6 +86,11 @@ BUILTINS = {
     "set_checkpoint": (23, 3, (), (), "set_checkpoint(x, y, z): respawn point"),
     "enable":       (24, 1, (), (), "enable(obj): bring back a removed/disabled object"),
     "spawn":        (25, 4, (0,), (), 'spawn("Name", x, y, z) -> a free copy of a spawn-pool object placed at x, y, z (or null)'),
+    "save_game":    (26, 0, (), (), "save_game(): save progress (this stage, lives, coins, score, globals) to the memory card; true if it worked"),
+    "load_game":    (27, 0, (), (), "load_game(): load the save and go to its stage; false if there is none"),
+    "has_save":     (28, 0, (), (), "has_save(): is there a save on the memory card"),
+    "get_global":   (29, 1, (), (), "get_global(i): one of 32 values (0-31) that last across stages and are saved with save_game()"),
+    "set_global":   (30, 2, (), (), "set_global(i, v): set global value i (0-31); a new game clears them"),
 }
 BUILTIN_DEFAULTS = {"message": {1: 180}}
 

@@ -2,6 +2,7 @@
 // in runtime/engine.c (script_call, builtin, prop_get/set, update_tree); keep
 // them identical. Bytecode comes from exporter/psxscript.py via the server.
 import { isin, icos } from "./compile.js";
+const SAVE_GLOBALS = 32;   // game.js / engine.h
 
 export const CB = { READY: 0, PROCESS: 1, ENTER: 2, EXIT: 3, INTERACT: 4 };
 export const CALLBACKS = ["_ready", "_process", "_on_enter", "_on_exit", "_on_interact"];
@@ -13,7 +14,7 @@ const OPS = ["NOP", "PUSH8", "PUSH16", "PUSH32", "POP", "DUP", "LDL", "STL", "LD
   "PRINTS", "PRINTI", "PRINTNL"];
 const O = Object.fromEntries(OPS.map((n, i) => [n, i]));
 const VM_STACK = 160, VM_FRAMES = 16, VM_BUDGET = 20000, FP = 8, COYOTE = 6;
-const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4];
+const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2];
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
 const idiv = (a, b) => Math.trunc(a / b);
 
@@ -219,6 +220,15 @@ function builtin(g, id, self, s, a) {
     case 25:
       if (a[0] < 0 || a[0] >= s.strings.length) return -1;
       return g.spawnObj(s.strings[a[0]], a[1], -a[2], -a[3]);
+    case 26: return g.writeSave(g.sceneIdx);
+    case 27:
+      if (!g.saveOk) return 0;
+      g.applySave();
+      g.pendingScene = g.saveRec[1];
+      return 1;
+    case 28: return g.saveOk ? 1 : 0;
+    case 29: return a[0] >>> 0 < SAVE_GLOBALS ? g.globals[a[0]] : 0;
+    case 30: if (a[0] >>> 0 < SAVE_GLOBALS) g.globals[a[0]] = a[1]; return 0;
   }
   return 0;
 }

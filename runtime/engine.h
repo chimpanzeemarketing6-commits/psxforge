@@ -201,6 +201,18 @@ typedef struct {
 
 #define GAME_PERF_METER 0x01   /* show CPU / script load in the corner */
 #define GAME_DISC_DATA  0x02   /* textures, sounds and meshes live in GAME.DAT */
+#define GAME_SAVES      0x04   /* uses the memory card (save_game() etc.)     */
+#define GAME_CONTINUE   0x08   /* title screen offers CONTINUE when a save exists */
+#define GAME_AUTOSAVE   0x10   /* save after each stage clear                 */
+
+/* ---- Memory card (GAME_SAVES) ------------------------------------------ *
+ * One 8 KB block, file pf_save_name ("bu00:BASLUS-....."). It starts with
+ * pf_save_head: the 128-byte "SC" title frame (Shift-JIS title, icon CLUT)
+ * and the 128-byte 16x16 icon frame. The save record follows at 256:
+ * SAVE_INTS int32s = magic, scene, lives, coins, score, SAVE_GLOBALS globals. */
+#define SAVE_GLOBALS    32
+#define SAVE_INTS       (5 + SAVE_GLOBALS)
+#define SAVE_MAGIC      0x31534650     /* "PFS1" */
 
 /* ---- Data on the CD (GAME_DISC_DATA) ----------------------------------- *
  * GAME.DAT holds raw arrays only (no pointers), each starting on a 2048-byte
@@ -226,5 +238,7 @@ typedef struct {
 /* Provided by generated scene_data.c */
 extern const PFGame pf_game;
 extern const PFDisc pf_disc;
+extern const char pf_save_name[];
+extern const uint8_t pf_save_head[256];
 
 #endif

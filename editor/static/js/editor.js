@@ -700,7 +700,7 @@ async function startPlay(fromTitle = false, spawn = null) {
   if (compiled.length) consoleLog(`▶ Play (${compiled.length} script${compiled.length > 1 ? "s" : ""})`, "info");
   S.game = new Game(S.project, scenes, fromTitle ? 0 : S.scene, !fromTitle,
     { audio: S.audio, sfx: sfxIndices(S.project), titleMusic: soundIndex(sounds, S.project.titleMusic),
-      scripts: compiled.map(r => prepareScript(r, r.name)), log: consoleLog });
+      scripts: compiled.map(r => prepareScript(r, r.name)), log: consoleLog, storage: cardStorage() });
   if (spawn && S.game.player >= 0) {
     S.game.px = spawn[0] << 8; S.game.py = spawn[1] << 8; S.game.pz = spawn[2] << 8;
     S.game.camYaw = Math.round(-S.cam.yaw * 4096 / (2 * Math.PI)) & 4095;
@@ -713,6 +713,17 @@ async function startPlay(fromTitle = false, spawn = null) {
   document.activeElement.blur();
   S.lastT = performance.now(); S.acc = 0;
 }
+// Play mode's memory card: one save per project in localStorage.
+function cardStorage() {
+  const key = "psxforge.save." + (S.name || "untitled");
+  return {
+    load() { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } },
+    save(rec) { try { localStorage.setItem(key, JSON.stringify(rec)); return true; } catch { return false; } },
+    clear() { localStorage.removeItem(key); },
+    exists() { return localStorage.getItem(key) !== null; },
+  };
+}
+
 function stopPlay() {
   S.game = null;
   if (S.audio) { S.audio.stop(); S.audio = null; }
@@ -1032,6 +1043,11 @@ function renderInspector() {
       el("div", { class: "help" }, "Shows CPU and GPU load and script cost in the corner of the built game, measured on the console. Turn it off before release."),
       field("Load data from CD", checkIn(p.discData, v => { if (v) p.discData = true; else delete p.discData; })),
       el("div", { class: "help" }, "Puts textures, sounds and level meshes in GAME.DAT on the disc instead of inside the program. Textures and sounds stream into video and sound memory at boot, and each level's meshes load when the level starts, so a big game leaves much more of the PS1's 2 MB free. Turn it on when the game outgrows memory."),
+      field("Memory card", selectIn([["", "Off"], ["continue", "CONTINUE on title"], ["auto", "CONTINUE + auto-save"]],
+        p.saves || "", v => { if (v) p.saves = v; else delete p.saves; })),
+      el("div", { class: "help" }, "Saves the stage, lives, coins, score and the 32 script globals (set_global / get_global) to memory card slot 1. Auto-save saves after each stage clear. ",
+        "Scripts can also call save_game(), load_game() and has_save(). Play mode keeps its save in the editor instead of a card. ",
+        ...(cardStorage().exists() ? [el("button", { onclick: () => { cardStorage().clear(); toast("Play-mode save deleted"); renderInspector(); } }, "Delete Play-mode save")] : [])),
       sfxTable,
       el("div", { class: "help" }, "Scenes play in order. Reaching the goal of the last scene wins the game. ",
         "The built disc boots to a title screen; press START."),

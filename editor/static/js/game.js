@@ -14,6 +14,15 @@ export const VM_CYCLES_PER_OP = 90;   // ~60 instructions (all-in, incl. builtin
 export const scriptLoadPct = ops => Math.round(ops * VM_CYCLES_PER_OP * 100 / (33868800 / 60));
 
 const FP = 8, COYOTE = 6, JUMP_BUFFER = 6, SCREEN_W = 320;
+// Memory card (engine.c card_*): the save is a list of SAVE_INTS numbers.
+export const SAVE_GLOBALS = 32;
+export const SAVE_MAGIC = 0x31534650;
+const SAVE_CALL = /\b(save_game|load_game|has_save)\s*\(/;
+export function usesCard(project) {
+  if (project.saves === "continue" || project.saves === "auto") return true;
+  return (project.scripts || []).some(sc => SAVE_CALL.test(sc.source || ""));
+}
+
 export const ST = { TITLE: 0, PLAY: 1, DEAD: 2, CLEAR: 3, WIN: 4, GAMEOVER: 5, PAUSE: 6 };
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
 const idiv = (a, b) => Math.trunc(a / b);
@@ -32,7 +41,8 @@ function iatan2(y, x) {
 
 export class Game {
   // opts: { audio: {play(i), music(i)}, sfx: [sound index per SFX event], titleMusic,
-  //         scripts: [prepared scripts (vm.js prepareScript)], log(text, kind) }
+  //         scripts: [prepared scripts (vm.js prepareScript)], log(text, kind),
+  //         storage: {load() -> array|null, save(array) -> bool} (the memory card) }
   constructor(project, scenes, startScene = 0, skipTitle = true, opts = {}) {
     this.project = project;
     this.scenes = scenes;           // compiled scenes
@@ -48,6 +58,12 @@ export class Game {
     this.padNow = 0; this.padPrev = 0;
     this.lives = project.lives || 3;
     this.coins = 0; this.score = 0;
+    this.storage = opts.storage || null;
+    this.cardOn = usesCard(project);
+    this.globals = new Int32Array(SAVE_GLOBALS);
+    this.saveRec = new Int32Array(5 + SAVE_GLOBALS);
+    this.saveOk = false;
+    this.titleSel = 0;
     this.frame = 0; this.timer = 0;
     this.prev = {};
     this.camYaw = 0;
@@ -56,6 +72,7 @@ export class Game {
     this.pendingScene = -1;
     this.pauseSel = 0;
     this.hud = { texts: [], box: null, fade: 0 };
+    this.readSave();
     if (skipTitle) {
       this.load(startScene);
       this.snapCamera();
@@ -470,14 +487,49 @@ export class Game {
       (this.pz >> FP) - ((icos(this.camYaw) * dist) >> 12)];
   }
 
+  // ---- memory card (engine.c card_read_save / card_write_save / apply_save)
+  readSave() {
+    this.saveOk = false;
+    if (!this.cardOn || !this.storage) return;
+    const r = this.storage.load();
+    if (!r || r.length !== this.saveRec.length) return;
+    this.saveRec.set(r);
+    if (this.saveRec[0] !== SAVE_MAGIC || this.saveRec[1] < 0 || this.saveRec[1] >= this.scenes.length) return;
+    this.saveOk = true;
+  }
+
+  writeSave(sceneNo) {
+    if (!this.cardOn) return 0;
+    const r = this.saveRec;
+    r[0] = SAVE_MAGIC; r[1] = sceneNo; r[2] = this.lives; r[3] = this.coins; r[4] = this.score;
+    r.set(this.globals, 5);
+    this.saveOk = true;
+    return this.storage && this.storage.save(Array.from(r)) ? 1 : 0;
+  }
+
+  applySave() {
+    const r = this.saveRec;
+    this.lives = r[2]; this.coins = r[3]; this.score = r[4];
+    this.globals.set(r.subarray(5));
+  }
+
   startGame() {
     this.lives = this.project.lives || 3;
     this.coins = this.score = 0;
+    this.globals.fill(0);
     this.load(0); this.snapCamera();
     this.state = ST.PLAY;
   }
 
+  continueGame() {
+    this.applySave();
+    this.load(this.saveRec[1]); this.snapCamera();
+    this.state = ST.PLAY;
+  }
+
   goTitle() {
+    this.readSave();
+    this.titleSel = this.saveOk ? 1 : 0;
     this.load(0); this.snapCamera();
     this.playMusic(this.titleMusic);
     this.state = ST.TITLE;
@@ -525,6 +577,15 @@ export class Game {
         this.camYaw += 6; this.updateEntities(); this.snapCamera();
         this.textC(72, this.project.title || "PSXFORGE GAME");
         this.textC(96, this.project.subtitle || "MADE WITH PSXFORGE");
+        if (this.saveOk && (this.project.saves === "continue" || this.project.saves === "auto")) {
+          ["NEW GAME", "CONTINUE"].forEach((it, k) => this.text(116, 152 + k * 12, `${k === this.titleSel ? ">" : " "} ${it}`));
+          if (pressed("up") || pressed("down")) { this.titleSel ^= 1; this.sfx(SFX.SELECT); }
+          if (pressed("start") || pressed("cross")) {
+            this.sfx(SFX.SELECT);
+            if (this.titleSel) this.continueGame(); else this.startGame();
+          }
+          break;
+        }
         if ((this.frame >> 5) & 1) this.textC(160, "PRESS START");
         if (pressed("start") || pressed("cross")) { this.sfx(SFX.SELECT); this.startGame(); }
         break;
@@ -568,7 +629,9 @@ export class Game {
         if (this.timer > 60) this.fade = imin(255, (this.timer - 60) * 8);
         if (this.timer > 92) {
           if (this.sceneIdx + 1 >= this.scenes.length) { this.state = ST.WIN; this.timer = 0; this.fade = 0; }
-          else { this.load(this.sceneIdx + 1); this.snapCamera(); this.state = ST.PLAY; }
+          else {
+            if (this.project.saves === "auto") this.writeSave(this.sceneIdx + 1);
+            this.load(this.sceneIdx + 1); this.snapCamera(); this.state = ST.PLAY; }
         }
         break;
       case ST.WIN:

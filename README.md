@@ -139,13 +139,30 @@ func _on_enter(other):       # the player touched this object
 
 **Properties** (editor axes, Y up, angles in degrees): `x y z rx ry rz active visible vel_y`, plus read-only `grounded start_x start_y start_z`. **Game values:** `score coins lives keys gems time_left`, plus read-only `frame scene`.
 
-**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)`, `spawn("Name", x, y, z)` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
+**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)`, `spawn("Name", x, y, z)`, `save_game()`, `load_game()`, `has_save()`, `get_global(i)`, `set_global(i, v)` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
 
 **Limits:** each callback may run 20,000 instructions per frame, with 16 nested calls, 128 object variables and 64 locals per script, and 4,096 script variables per scene. The compiler is `exporter/psxscript.py`; run `python3 exporter/psxscript.py file.psx` to compile one from the command line.
 
 **Spawning at runtime:** the PS1 has no memory to spare for creating objects on the fly, so PSXForge uses **spawn pools**. Give an object (a bullet, a particle, an enemy) a **Spawn pool** size N in the Inspector. The game then holds N hidden copies of it. `spawn("Bullet", x, y, z)` wakes the first free copy at that spot, resets it, runs its `_ready()` and returns it, or returns `null` when all N are in use. `destroy(obj)` puts a copy back in the pool. A pool can hold up to 64 copies, and the copies count towards the 256-object limit. The player can't be pooled. The **turret** script in scripting_demo shows this.
 
 **Performance:** tick **Perf meter** in the Game settings to draw `CPU nn% GPU nn%` and `SCRIPT nnnn OPS` in a corner of the screen, on the PS1 and in Play mode. On hardware, CPU is the share of the frame spent in game logic and drawing setup, measured with root counter 1, and GPU is the time spent waiting for drawing to finish. While Play mode runs, the status bar estimates the scripts' share of the PS1's CPU time. Measured on the real runtime compiled for the R3000, one script instruction costs about 60 MIPS instructions with dispatch, so 1,000 ops per frame take about 2% of the CPU at 60 fps. The scripting_demo scripts use about 1%.
+
+**Globals and saves:** `set_global(i, v)` and `get_global(i)` hold 32 numbers (0–31) that last from stage to stage, unlike object variables. They're good for unlocks, collected items and story flags. A new game clears them. `save_game()` writes the current stage, lives, coins, score and the 32 globals to the memory card and returns `true` if the card took it. `load_game()` restores them and jumps to the saved stage, returning `false` when there is no save. `has_save()` tells you whether one exists. See **Memory card saves** below.
+
+## Memory card saves
+
+Pick a **Memory card** mode in Game settings:
+
+- **CONTINUE on title**: if a save exists, the title screen offers NEW GAME / CONTINUE. Scripts decide when to save, for example at a save point with `save_game()`.
+- **CONTINUE + auto-save**: also saves after every stage clear, as "start of the next stage".
+
+The game uses one 8 KB block on the card in slot 1. In the console's memory card manager it shows the game title and a small icon. The save is read when the title screen opens, so `has_save()` and CONTINUE never wait on the card. A write takes about a second on hardware, and the game pauses while it happens. Scripts that call `save_game()`, `load_game()` or `has_save()` turn the card on even when the mode is Off. In **Play mode** the save is kept in the editor, one per project, so CONTINUE can be tried without building a disc; **Delete Play-mode save** in Game settings clears it. The card code goes through the BIOS memory card functions. hostsim tests it against a fake card file, but it hasn't been tried on real hardware yet.
+
+## Memory and loading from CD
+
+The PS1 has 2 MB of RAM. About 1.9 MB of it is left for the game once the BIOS and the stack have their share. The **RAM nn%** button in the status bar estimates how much the built game will use. Click it for a breakdown (engine, meshes, textures, sounds, scenes, scripts and load buffers), plus video and sound memory bars. The estimate matches real builds to within a few dozen bytes. Above 90% it shows as a warning in the Problems panel and above 100% as an error, and the build stops with a clear message instead of making a disc that crashes.
+
+By default everything is compiled into the program. Ticking **Load data from CD** in Game settings puts textures, sounds and level meshes in a `GAME.DAT` file on the disc instead. At boot, textures and sounds stream straight into video and sound memory, and each level's meshes load from the CD when the level starts, so only one level's geometry is in RAM at a time. Big multi-level games need this. The memory meter tells you when turning it on would help and how much it would free. Play mode is the same either way.
 
 ## Prefabs
 
@@ -188,6 +205,8 @@ python3 editor/server.py --emulator "/Applications/DuckStation.app/Contents/MacO
 
 `--save-config` stores `--sdk`, `--target` and `--emulator` in `psxforge.config.json`, so next time `python3 editor/server.py` is enough.
 For safety, the emulator command can only be set from the command line or that file, never from the browser.
+
+In the desktop app, **⚙ App settings** (top bar) does the same with folder and file pickers: SDK folder, toolchain folder (if the compiler isn't on your PATH) and emulator. It also shows what was detected, and **📂 Folder** opens the projects or build folder.
 
 **Command-line build without the GUI:**
 
@@ -243,6 +262,7 @@ builds/<name>/          generated C projects and build output
 
 ## PS1 limits to keep in mind
 
+- 2 MB of RAM for everything (see **Memory and loading from CD**), 1 MB of video RAM and 512 KB of sound RAM.
 - About 1,500 visible triangles per frame at 60 fps. The status bar turns red above that.
 - Textures are 4bpp with 16 colours, up to 256×256, at most 10 per game. You can make palette index 0 transparent.
 - Collisions use axis-aligned boxes (shown as a yellow wireframe). Ramps collide as boxes.

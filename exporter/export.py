@@ -41,6 +41,10 @@ CAM_MODES = ["follow", "fixed", "side", "top"]
 MAX_TEXTURES = 10
 GAME_PERF_METER = 0x01   # engine.h GAME_* flags
 GAME_DISC_DATA = 0x02
+GAME_SAVES = 0x04
+GAME_CONTINUE = 0x08
+GAME_AUTOSAVE = 0x10
+SAVE_CALL = re.compile(r"\b(save_game|load_game|has_save)\s*\(")
 SPU_RAM = 0x7f000 - 0x1010   # bytes available for samples
 ONE = 4096
 
@@ -825,6 +829,7 @@ def generate_scene_data(project):
         parts.append(disc_c)
     else:
         parts.append("const PFDisc pf_disc = { 0, 0, 0, 0, 0, 0 };")
+    parts.append(save_c(project))
     tb = rgb(project.get("titleBg"), (20, 10, 40))
     sfx_idx = [sound_index(sounds, sfx.get(ev)) for ev in SFX_EVENTS]
     parts.append("const PFGame pf_game = { %s, %s, %s, %d, %s, %d, scenes, %d, %d, {%d,%d,%d}, "
@@ -839,8 +844,94 @@ def generate_scene_data(project):
 
 
 def game_flags(project):
+    saves = project.get("saves") or ""
     return ((GAME_PERF_METER if project.get("perfMeter") else 0) |
-            (GAME_DISC_DATA if project.get("discData") else 0))
+            (GAME_DISC_DATA if project.get("discData") else 0) |
+            (GAME_SAVES if uses_card(project) else 0) |
+            (GAME_CONTINUE if saves in ("continue", "auto") else 0) |
+            (GAME_AUTOSAVE if saves == "auto" else 0))
+
+
+def uses_card(project):
+    """The memory card is set up when Game settings turn saves on or a script
+    calls save_game() / load_game() / has_save(). (Mirrored in game.js.)"""
+    if (project.get("saves") or "") in ("continue", "auto"):
+        return True
+    return any(SAVE_CALL.search(sc.get("source", "")) for sc in project.get("scripts") or [])
+
+
+def sjis_title(text):
+    """Memory card titles are Shift-JIS: ASCII -> full-width, 32 chars max."""
+    out = bytearray()
+    for ch in text.upper()[:32]:
+        o = ord(ch)
+        if ch == " ":
+            out += b"\x81\x40"
+        elif "0" <= ch <= "9":
+            out += bytes((0x82, 0x4F + o - 48))
+        elif "A" <= ch <= "Z":
+            out += bytes((0x82, 0x60 + o - 65))
+        else:
+            sym = {"-": 0x5D, ".": 0x44, ",": 0x43, "!": 0x49, "?": 0x48, ":": 0x46, "'": 0x66,
+                   "&": 0x95, "/": 0x5E, "(": 0x69, ")": 0x6A, "+": 0x7B}.get(ch)
+            out += bytes((0x81, sym)) if sym else b"\x81\x40"
+    return bytes(out[:64]).ljust(64, b"\0")
+
+
+# 16x16 save icon: the four pad shapes on the title background (1 = bg, 2-5 shapes)
+SAVE_ICON = [
+    "1111111111111111",
+    "1112111111444111",
+    "1122211114111411",
+    "1122211114111411",
+    "1222221114111411",
+    "1222221111444111",
+    "1111111111111111",
+    "1111111111111111",
+    "1311131155555511",
+    "1131311151111511",
+    "1113111151111511",
+    "1131311151111511",
+    "1311131151111511",
+    "1111111155555511",
+    "1111111111111111",
+    "1111111111111111",
+]
+
+
+def save_name(project):
+    title = project.get("title") or project.get("name") or "PSXFORGE"
+    tag = re.sub(r"[^A-Z0-9]", "", title.upper())[:8] or "PSXFORGE"
+    num = sum((i + 1) * ord(c) for i, c in enumerate(title)) % 100000
+    return f"bu00:BASLUS-{num:05d}{tag}"
+
+
+def save_header(project):
+    """pf_save_head: the 'SC' title frame + 16-colour 16x16 icon frame."""
+    def c15(rgb_):
+        r, g, b = (v >> 3 for v in rgb_)
+        return r | (g << 5) | (b << 10) | 0x8000
+    bg = rgb(project.get("titleBg"), (20, 10, 40))
+    pal = [0, c15(bg), c15((90, 200, 120)), c15((230, 80, 90)), c15((120, 140, 255)), c15((230, 120, 220))]
+    pal += [0] * (16 - len(pal))
+    head = bytearray(256)
+    head[0:4] = b"SC\x11\x01"                      # magic, 1-frame icon, 1 block
+    title = project.get("title") or project.get("name") or "PSXFORGE GAME"
+    head[4:68] = sjis_title(title)
+    head[0x60:0x80] = struct.pack("<16H", *pal)
+    for y, row in enumerate(SAVE_ICON):
+        for x in range(0, 16, 2):
+            head[128 + y * 8 + x // 2] = int(row[x]) | (int(row[x + 1]) << 4)
+    return bytes(head)
+
+
+def save_c(project):
+    if not uses_card(project):
+        return 'const char pf_save_name[] = "";\nconst uint8_t pf_save_head[256] = { 0 };'
+    head = save_header(project)
+    rows = [", ".join(str(b) for b in head[i:i + 32]) for i in range(0, 256, 32)]
+    return ("const char pf_save_name[] = %s;\nconst uint8_t pf_save_head[256] = {\n%s\n};"
+            % (c_str(save_name(project)), ",\n".join(rows)))
 
 
 SECTOR = 2048
