@@ -15,8 +15,19 @@ export const CAM_MODES = ["follow", "fixed", "side", "top"];
 export const FLAG_SOLID = 1, FLAG_HIDDEN = 2, FLAG_STOMP = 4, FLAG_DISABLED = 8, FLAG_SHADOW = 16;
 export const FACE_DOUBLE = 1, FACE_UNLIT = 2, FACE_SEMI = 4, FACE_FLOOR = 8;
 
+// Same approximation as libpsn00b's isin() (coranac isin_S4), so play mode
+// matches the console bit for bit.
+function psnSin(x) {
+  const c = x << 20;
+  x -= 1 << 10;
+  x = (x << 21) >> 21;
+  x = Math.imul(x, x) >> 6;
+  let y = 19900 - (Math.imul(x, 3516) >> 14);
+  y = 4096 - (Math.imul(x, y) >> 16);
+  return c >= 0 ? y : -y;
+}
 const SIN = new Int16Array(4096);
-for (let i = 0; i < 4096; i++) SIN[i] = Math.round(Math.sin(i / 4096 * Math.PI * 2) * 4096);
+for (let i = 0; i < 4096; i++) SIN[i] = psnSin(i);
 export const isin = a => SIN[a & 4095];
 export const icos = a => SIN[(a + 1024) & 4095];
 
