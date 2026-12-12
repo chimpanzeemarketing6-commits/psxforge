@@ -8,6 +8,7 @@ import { prepareScript } from "./vm.js";
 import { loadReference, reference, compileScripts, CodeEditor, SCRIPT_TEMPLATE } from "./scripting.js";
 import { imageToTexture, textureToCanvas } from "./texture.js";
 import { validateProject, removeUnusedAssets } from "./validate.js";
+import { memoryEstimate, memoryAdvice, fmtKB, RAM_TOTAL, RAM_KERNEL, RAM_STACK } from "./memory.js";
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -1591,11 +1592,50 @@ function updateProblems() {
     const r = S.scriptRes.get(sc.name);
     if (r && r.src === sc.source && !r.ok) for (const er of r.errors) S.problems.unshift({ level: "error", msg: `Script "${sc.name}" line ${er.line}: ${er.msg}`, script: sc.name, line: er.line });
   }
+  updateMemory();
   const errs = S.problems.filter(p => p.level === "error").length, warns = S.problems.filter(p => p.level === "warn").length;
   const b = $("#btnProblems");
   b.textContent = errs ? `✖ ${errs} error${errs > 1 ? "s" : ""}${warns ? `, ${warns} warning${warns > 1 ? "s" : ""}` : ""}` : warns ? `⚠ ${warns} warning${warns > 1 ? "s" : ""}` : `✔ No problems`;
   b.className = errs ? "bad" : warns ? "warn" : "good";
   if (!$("#problemsPanel").hidden) renderProblems();
+}
+// Memory meter
+function updateMemory() {
+  try {
+    S.mem = memoryEstimate(S.project, scriptList().map(sc => ({ ...(S.scriptRes.get(sc.name) || {}), name: sc.name })));
+  } catch (e) { S.mem = null; console.warn("memory estimate failed", e); }
+  const b = $("#btnMemory"), m = S.mem;
+  if (!m) { b.textContent = "RAM ?"; return; }
+  const pct = Math.round(m.ram * 100 / m.ramUsable);
+  b.textContent = `RAM ${pct}%`;
+  b.className = pct > 100 ? "bad" : pct >= 90 ? "warn" : "";
+  const fix = memoryAdvice(m);
+  if (pct > 100) S.problems.unshift({ level: "error", msg: `The game needs ${fmtKB(m.ram)} of RAM but the PS1 has ${fmtKB(m.ramUsable)} free. ${fix}`, memory: true });
+  else if (pct >= 90) S.problems.unshift({ level: "warn", msg: `RAM is ${pct}% full (${fmtKB(m.ram)} of ${fmtKB(m.ramUsable)}). ${fix}`, memory: true });
+}
+function showMemory() {
+  updateMemory();
+  const m = S.mem;
+  if (!m) return;
+  const bar = (used, total, segs) => el("div", { class: "membar" }, segs.filter(([, v]) => v > 0).map(([cls, v, label]) =>
+    el("span", { class: "seg " + cls, style: `width:${Math.min(100, v * 100 / total)}%`, title: `${label}: ${fmtKB(v)}` })));
+  const line = (label, used, total) => el("div", { class: "memline" }, el("b", {}, label),
+    el("span", { class: used > total ? "bad" : "" }, `${fmtKB(used)} of ${fmtKB(total)} (${Math.round(used * 100 / total)}%)`));
+  const P = m.parts;
+  const ramSegs = [["engine", P.engine, "Engine code and work buffers"], ["meshes", P.meshes, "Meshes"], ["textures", P.textures, "Textures"],
+    ["sounds", P.sounds, "Sounds"], ["scenes", P.scenes + P.scripts, "Levels and scripts"], ["buffer", P.buffer, "CD load buffer"]];
+  const legend = el("table", { class: "memlegend" }, ramSegs.filter(([, v]) => v > 0).map(([cls, v, label]) =>
+    el("tr", {}, el("td", {}, el("span", { class: "sw " + cls })), el("td", {}, label), el("td", { class: "num" }, fmtKB(v)))));
+  showModal(el("h3", {}, "PS1 memory"),
+    line("Main RAM", m.ram, m.ramUsable), bar(m.ram, m.ramUsable, ramSegs), legend,
+    el("p", { class: "help" }, `The PS1 has ${fmtKB(RAM_TOTAL)} of RAM; ${fmtKB(RAM_KERNEL)} belong to the BIOS and ${fmtKB(RAM_STACK)} are kept for the stack. `,
+      m.disc ? `Textures, sounds and meshes load from GAME.DAT on the disc, so only one level's meshes are in RAM at a time (the biggest level needs ${fmtKB(m.biggestLevel)}).`
+        : m.discSaving > 0 ? `Everything is inside the program. "Load data from CD" in Game settings would free about ${fmtKB(m.discSaving)}.` : "Everything is inside the program.",
+      " This estimate matches real builds to within a few hundred bytes; Build PS1 Disc prints the exact figure."),
+    line("Video RAM", m.vram, m.vramTotal), bar(m.vram, m.vramTotal, [["engine", m.vram, "Screen buffers, font and texture pages"]]),
+    el("p", { class: "help" }, "Two 320×240 screen buffers, the font and one page per texture (at most 10)."),
+    line("Sound RAM", m.spu, m.spuTotal), bar(m.spu, m.spuTotal, [["sounds", m.spu, "Sounds"]]),
+    el("p", { class: "help" }, "All sounds are loaded into the sound chip's memory at boot. Shorten music or lower its sample rate if this is full."));
 }
 function renderProblems() {
   const ul = $("#problemList");
@@ -1608,6 +1648,7 @@ function renderProblems() {
   }
 }
 function gotoProblem(pr) {
+  if (pr.memory) return showMemory();
   if (pr.script !== undefined) return openScript(pr.script, pr.line);
   if (pr.scene !== undefined && pr.scene !== S.scene) { S.scene = pr.scene; frameScene(); }
   if (pr.entity !== undefined) { select("entity", pr.entity); focusSelected(); }
@@ -2155,6 +2196,7 @@ function wire() {
   $("#btnConsole").onclick = () => { const c = $("#consolePanel"); c.hidden = !c.hidden; layoutViewport(); };
   $("#btnCloseConsole").onclick = () => { $("#consolePanel").hidden = true; layoutViewport(); };
   $("#btnClearConsole").onclick = consoleClear;
+  $("#btnMemory").onclick = showMemory;
   const elist = $("#entityList");
   elist.addEventListener("dragover", ev => { if (S.dragEnts) { ev.preventDefault(); elist.classList.add("drop-root"); } });
   elist.addEventListener("dragleave", ev => { if (ev.target === elist) elist.classList.remove("drop-root"); });

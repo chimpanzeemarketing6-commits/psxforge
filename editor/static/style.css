@@ -214,3 +214,10 @@ button.wide { width: 100%; }
 .setbtns { display: flex; gap: 4px; }
 .setstat { grid-column: 2 / 4; font-size: 11px; }
 .setstat .ok { color: var(--green); } .setstat .bad { color: var(--red); } .status .warn { color: #e0b05a; }
+/* memory meter */
+#btnMemory.warn { color: #e0b05a; border-color: #8a6a34; } #btnMemory.bad { color: var(--red); border-color: #8a3434; }
+.memline { display: flex; justify-content: space-between; margin-top: 14px; } .memline .bad { color: var(--red); }
+.membar { display: flex; height: 14px; background: var(--panel2); border: 1px solid var(--line); border-radius: 3px; overflow: hidden; margin: 6px 0; }
+.membar .seg { height: 100%; } .memlegend { font-size: 12px; border-collapse: collapse; } .memlegend td { padding: 1px 8px 1px 0; } .memlegend .num { text-align: right; color: var(--dim); }
+.sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+.engine { background: #5a6478; } .meshes { background: #5a8de0; } .textures { background: #3fb98f; } .sounds { background: #d07ad6; } .scenes { background: #e0b05a; } .buffer { background: #e05a5a; }

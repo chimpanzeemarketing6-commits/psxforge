@@ -1034,8 +1034,54 @@ def build(out_dir, sdk=None, target=None, log=print, path=None):
             log(line.rstrip())
         if p.wait() != 0:
             raise ExportError(f"build step failed: {' '.join(cmd[:2])}")
+    for f in os.listdir(bdir):
+        if f.endswith(".elf"):
+            report_ram(os.path.join(bdir, f), log)
     outs = [os.path.join(bdir, f) for f in os.listdir(bdir) if f.endswith((".exe", ".bin", ".cue"))]
     return sorted(outs)
+
+
+# PS1 RAM: 2 MB, minus the BIOS/kernel area (64 KB) and room for the stack.
+# editor/static/js/memory.js uses the same numbers for the memory meter.
+RAM_USABLE = (2048 - 64 - 16) * 1024
+
+
+def elf_ram(path):
+    """(program bytes, buffer bytes): sizes of the loaded and zero-filled
+    sections of a MIPS ELF (what the .exe occupies in RAM once running)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:4] != b"\x7fELF" or data[4] != 1:
+        raise ValueError("not a 32-bit ELF file")
+    shoff, = struct.unpack_from("<I", data, 0x20)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x2e)
+    prog = bss = 0
+    for i in range(shnum):
+        _, sh_type, flags, _, _, size = struct.unpack_from("<IIIIII", data, shoff + i * shentsize)
+        if not flags & 0x2:          # SHF_ALLOC
+            continue
+        if sh_type == 8:             # SHT_NOBITS (.bss / .sbss)
+            bss += size
+        else:
+            prog += size
+    return prog, bss
+
+
+def report_ram(elf, log):
+    try:
+        prog, bss = elf_ram(elf)
+    except (OSError, ValueError, struct.error) as e:
+        log(f"(couldn't measure RAM use: {e})")
+        return
+    total = prog + bss
+    pct = total * 100 // RAM_USABLE
+    log(f"RAM: program {prog // 1024} KB + work buffers {bss // 1024} KB = {total // 1024} KB "
+        f"of {RAM_USABLE // 1024} KB ({pct}%)")
+    if total > RAM_USABLE:
+        raise ExportError(f"the game needs {total // 1024} KB of RAM but the PS1 has {RAM_USABLE // 1024} KB free. "
+                          "Turn on 'Load data from CD' in Game settings, or use fewer/smaller textures, sounds and meshes.")
+    if pct >= 90:
+        log("warning: RAM is nearly full; consider 'Load data from CD' in Game settings")
 
 
 def main():
