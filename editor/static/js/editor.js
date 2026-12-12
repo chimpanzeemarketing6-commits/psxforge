@@ -7,6 +7,7 @@ import { Game, scriptLoadPct } from "./game.js";
 import { prepareScript } from "./vm.js";
 import { loadReference, reference, compileScripts, CodeEditor, SCRIPT_TEMPLATE } from "./scripting.js";
 import { imageToTexture, textureToCanvas } from "./texture.js";
+import { readModelFiles, toMesh, mainImage, loadImage, weld } from "./importer.js";
 import { validateProject, removeUnusedAssets } from "./validate.js";
 import { memoryEstimate, memoryAdvice, fmtKB, RAM_TOTAL, RAM_KERNEL, RAM_STACK } from "./memory.js";
 
@@ -1629,6 +1630,98 @@ function updateMemory() {
   if (pct > 100) S.problems.unshift({ level: "error", msg: `The game needs ${fmtKB(m.ram)} of RAM but the PS1 has ${fmtKB(m.ramUsable)} free. ${fix}`, memory: true });
   else if (pct >= 90) S.problems.unshift({ level: "warn", msg: `RAM is ${pct}% full (${fmtKB(m.ram)} of ${fmtKB(m.ramUsable)}). ${fix}`, memory: true });
 }
+// Model import dialog: size, triangle budget, texture, live preview.
+function showImportModel(model) {
+  const full = weld(model).tris.length, img = mainImage(model);
+  const missing = model.images.filter(i => !i.blob).map(i => i.name);
+  const o = { name: model.name, size: 160, budget: Math.min(full, 300), useTex: img >= 0, texSize: 64, place: true };
+  const cv = el("canvas", { width: 320, height: 220, class: "imprev" });
+  const info = el("div", { class: "help" });
+  let mesh = null, timer = 0;
+  const update = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      mesh = toMesh(model, { size: o.size, budget: o.budget });
+      drawPreview(cv, mesh);
+      info.textContent = `${mesh.faces.length} triangles, ${mesh.verts.length} vertices (the file has ${full}). ` +
+        (mesh.faces.length > 600 ? "That's a lot for one PS1 object; the whole screen should stay under about 1,500." : "");
+    }, 60);
+  };
+  const doImport = async () => {
+    const m = toMesh(model, { size: o.size, budget: o.budget, image: o.useTex ? img : -1, texture: o.useTex ? S.project.textures.length : -1 });
+    m.name = o.name || model.name;
+    let tex = null;
+    if (o.useTex) {
+      if (S.project.textures.length >= 10) return alert("The PS1 build supports up to 10 textures. Untick the texture or delete one first.");
+      try { tex = imageToTexture(await loadImage(model.images[img].blob), m.name, o.texSize, false); }
+      catch (e) { return alert(e.message); }
+    }
+    closeModal();
+    mutate(() => {
+      const p = S.project;
+      if (tex) { m.texture = p.textures.length; p.textures.push(tex); } else m.texture = -1;
+      p.meshes.push(m);
+      if (o.place) {
+        const t = S.cam.target, at = fromEngine([snapV(t[0]), 0, snapV(t[2])]);
+        at[1] = 0;
+        scene().entities.push(newEntity(scene().entities.some(e => e.name === m.name) ? uniqueName(m.name) : m.name, p.meshes.length - 1, "static", at));
+        S.sel = { kind: "entity", idx: scene().entities.length - 1 }; S.multi.clear();
+      } else S.sel = { kind: "mesh", idx: p.meshes.length - 1 };
+    }, { assets: true });
+    toast(`Imported "${m.name}": ${m.faces.length} triangles${tex ? " + texture" : ""}`);
+  };
+  showModal(
+    el("h3", {}, "Import model"),
+    el("div", { class: "impgrid" }, cv, el("div", {},
+      field("Name", el("input", { type: "text", value: o.name, oninput: e => o.name = e.target.value })),
+      field("Size", el("input", { type: "number", value: o.size, step: 16, min: 8, onchange: e => { o.size = Math.max(8, +e.target.value || 160); update(); } })),
+      field("Triangles", el("input", { type: "range", min: Math.min(full, 12), max: full, value: o.budget, oninput: e => { o.budget = +e.target.value; update(); } })),
+      ...(img >= 0 ? [
+        field("Texture", el("input", { type: "checkbox", checked: o.useTex, onchange: e => o.useTex = e.target.checked })),
+        field("Texture size", el("select", { onchange: e => o.texSize = +e.target.value }, [32, 64, 128].map(n => el("option", { value: n, selected: n === o.texSize }, `${n}×${n}`)))),
+      ] : []),
+      field("Add to scene", el("input", { type: "checkbox", checked: o.place, onchange: e => o.place = e.target.checked })),
+    )),
+    info,
+    el("div", { class: "help" }, "Size is the longest side in world units (the hero is about 64 tall). Big models are simplified to the triangle count; " +
+      "the PS1 has one 16-colour texture per object, so extra materials become flat colours." +
+      (missing.length ? ` Not found: ${missing.join(", ")}. Pick the texture files together with the model to use them.` : "")),
+    el("div", { class: "row" }, el("button", { class: "primary", onclick: doImport }, "Import")),
+  );
+  update();
+}
+
+// Flat-shaded preview of a mesh on a 2D canvas (painter's algorithm).
+function drawPreview(cv, m) {
+  const ctx = cv.getContext("2d"), W2 = cv.width, H2 = cv.height;
+  ctx.fillStyle = "#15171c"; ctx.fillRect(0, 0, W2, H2);
+  const a = 0.6, b = -0.45, ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+  const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+  for (const v of m.verts) for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i], v[i]); hi[i] = Math.max(hi[i], v[i]); }
+  const c = lo.map((x, i) => (x + hi[i]) / 2), ext = Math.max(...hi.map((x, i) => x - lo[i])) || 1, sc = Math.min(W2, H2) * 0.8 / ext;
+  const P = m.verts.map(v => {
+    const x = v[0] - c[0], y = v[1] - c[1], z = v[2] - c[2];
+    const x1 = x * ca + z * sa, z1 = -x * sa + z * ca;
+    const y2 = y * cb - z1 * sb, z2 = y * sb + z1 * cb;
+    return [W2 / 2 + x1 * sc, H2 / 2 - y2 * sc, z2];
+  });
+  const L = [0.4, 0.8, 0.45], ll = Math.hypot(...L);
+  const tris = m.faces.map(f => {
+    const [p0, p1, p2] = f.v.map(i => P[i]);
+    const u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]], w = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    const nl = Math.hypot(...n) || 1;
+    const lit = 0.35 + 0.65 * Math.abs((n[0] * L[0] - n[1] * L[1] + n[2] * L[2]) / (nl * ll));
+    return { f, pts: [p0, p1, p2], z: (p0[2] + p1[2] + p2[2]) / 3, lit };
+  }).sort((x, y) => y.z - x.z);
+  for (const t of tris) {
+    const col = (t.f.color || m.color || [200, 200, 200]).map(x => Math.round(Math.min(255, x * t.lit)));
+    ctx.fillStyle = ctx.strokeStyle = `rgb(${col})`;
+    ctx.beginPath(); ctx.moveTo(t.pts[0][0], t.pts[0][1]); ctx.lineTo(t.pts[1][0], t.pts[1][1]); ctx.lineTo(t.pts[2][0], t.pts[2][1]); ctx.closePath();
+    ctx.fill(); ctx.stroke();
+  }
+}
+
 function showMemory() {
   updateMemory();
   const m = S.mem;
@@ -2238,13 +2331,11 @@ function wire() {
   for (const name of Object.keys(PRIMITIVES)) pb.append(el("button", { onclick: () => mutate(() => { S.project.meshes.push(PRIMITIVES[name]()); S.sel = { kind: "mesh", idx: S.project.meshes.length - 1 }; }, { assets: true }) }, "+ " + name));
 
   $("#objFile").onchange = async ev => {
-    const f = ev.target.files[0]; ev.target.value = "";
-    if (!f) return;
-    try {
-      const m = parseOBJ(await f.text(), f.name.replace(/\.obj$/i, ""));
-      mutate(() => { S.project.meshes.push(m); S.sel = { kind: "mesh", idx: S.project.meshes.length - 1 }; }, { assets: true });
-      toast(`Imported ${m.faces.length} faces (scaled to 160 units)`);
-    } catch (e) { alert("OBJ import failed: " + e.message); }
+    const files = [...ev.target.files]; ev.target.value = "";
+    if (!files.length) return;
+    let model;
+    try { model = await readModelFiles(files); } catch (e) { return alert("Model import failed: " + e.message); }
+    showImportModel(model);
   };
   $("#imgFile").onchange = async ev => {
     const f = ev.target.files[0]; ev.target.value = "";

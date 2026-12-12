@@ -221,3 +221,8 @@ button.wide { width: 100%; }
 .membar .seg { height: 100%; } .memlegend { font-size: 12px; border-collapse: collapse; } .memlegend td { padding: 1px 8px 1px 0; } .memlegend .num { text-align: right; color: var(--dim); }
 .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
 .engine { background: #5a6478; } .meshes { background: #5a8de0; } .textures { background: #3fb98f; } .sounds { background: #d07ad6; } .scenes { background: #e0b05a; } .buffer { background: #e05a5a; }
+
+/* model import dialog */
+.impgrid { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 12px; align-items: start; }
+.impgrid .field input:not([type=checkbox]), .impgrid .field select { width: 100%; box-sizing: border-box; }
+.imprev { border: 1px solid var(--line, #333); border-radius: 4px; background: #15171c; }

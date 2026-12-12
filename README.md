@@ -38,7 +38,7 @@ python3 editor/server.py                     # or the same editor in a web brows
 | Area | What it does |
 |---|---|
 | **Scene tab** | Pick and add scenes. One-click "add" buttons: Player, Ground, Block, Platform, Moving platform, Gem, Enemy, Spikes, Goal, Decoration, Ramp, Pillar, Coin, Checkpoint, Spring, Key, Door, Chaser, Falling block, Switch, Trigger zone. Entity list. |
-| **Assets tab** | Mesh library: built-in low-poly primitives and **.OBJ import** (auto-scaled). Textures: **import any image**, which is quantised to a 16-colour 4bpp PS1 texture. Procedural textures. |
+| **Assets tab** | Mesh library: built-in low-poly primitives and **Import model**: `.obj` (with `.mtl` colours) or `.gltf`/`.glb` (node transforms, material and vertex colours, base-colour texture). A preview dialog sets the size and reduces big models to a triangle budget with quadric edge collapse, and the texture is converted to a 16-colour PS1 texture. Pick the `.mtl`, `.bin` and image files together with the model. Textures: **import any image**, which is quantised to a 16-colour 4bpp PS1 texture. Procedural textures. |
 | **Audio tab** | Sound effects and music. Make sounds with the built-in synthesizer (effects with pitch sweeps and arpeggios, or melodies written as notes like `C4 E4 G4:2 -`), or **import WAV/OGG/MP3**. ▶ previews a sound. A meter shows how much of the PS1's 512 KB sound RAM is used. |
 | **Viewport** | 320×240 software renderer that mimics the PS1: affine texture warping, vertex snapping, 15-bit colour with dithering, ordering-table depth sorting (no z-buffer). |
 | **Inspector** | Edit the selected entity, mesh, texture, scene or the game settings. |
@@ -242,7 +242,8 @@ editor/static/          the GUI (no build step, no dependencies)
   js/render.js          PS1-accurate software renderer
   js/game.js            play-mode simulation, a line-by-line port of runtime/engine.c
   js/compile.js         editor → engine-space conversion (mirrors the exporter exactly)
-  js/geometry.js        primitives, OBJ import, demo project
+  js/geometry.js        primitives, demo project
+  js/importer.js        model import: OBJ/MTL, glTF/GLB, polygon reduction
   js/texture.js         image → 4bpp/16-colour texture quantiser
   js/validate.js        Problems-panel checks and unused-asset cleanup
   js/audio.js           sound synthesizer (same as the exporter's), WebAudio playback, audio import
