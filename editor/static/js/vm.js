@@ -236,14 +236,41 @@ function builtin(g, id, self, s, a) {
   return 0;
 }
 
+const lineOf = (s, pc) => (s.lines || []).reduce((l, [off, ln]) => off <= pc ? ln : l, 0);
+
+// ------------------------------------------------------------- debugger --
+// With g.dbg set (play mode with breakpoints or a pending step), every
+// statement the VM reaches is recorded with the values it sees. Recording
+// reads state only, so the game runs exactly as it would without it.
+export const GLOBAL_NAMES = ["score", "coins", "lives", "keys", "gems", "time_left", "frame", "scene"];
+export const DBG_MAX_EVENTS = 20000;
+function dbgEvent(g, dbg, ent, s, line, fn, st, bp, vars, vbase, frames, error) {
+  if (dbg.events.length >= DBG_MAX_EVENTS) { dbg.truncated = true; return; }
+  const f = s.funcs[fn], names = f.locals || [];
+  const locals = [];
+  for (let k = 0; k < f.nlocals; k++) if (names[k]) locals.push([names[k], st[bp + k]]);
+  dbg.events.push({
+    call: dbg.cur.call, ent, obj: g.scene.names[ent], script: s.name, line, fn: f.name, depth: frames.length, error,
+    stack: frames.map(([cfn, cpc]) => ({ fn: s.funcs[cfn].name, line: lineOf(s, cpc - 1) })),
+    locals, vars: (s.vars || []).map((v, k) => [v.name, vars[vbase + k]]),
+    globals: GLOBAL_NAMES.map((n, k) => [n, globGet(g, k)]),
+  });
+}
+
 function fail(g, ent, s, why, pc) {
-  const line = (s.lines || []).reduce((l, [off, ln]) => off <= pc ? ln : l, 0);
+  const line = lineOf(s, pc);
+  if (g.dbg && g.dbg.cur) { const c = g.dbg.cur; dbgEvent(g, g.dbg, ent, s, line, c.fn, c.st, c.bp, g.vars, g.scene.ents[ent].vars, c.frames(), why); }
   g.log(`script error: ${why} in '${s.name}' line ${line} (object "${g.scene.names[ent]}")`, "error");
   g.ents[ent].noscript = true;
 }
 
 // engine.c script_call()
 export function scriptCall(g, ent, cb, arg) {
+  if (!g.dbg) return runCall(g, ent, cb, arg);
+  const outer = g.dbg.cur;   // a built-in can run another object's callback
+  try { return runCall(g, ent, cb, arg); } finally { g.dbg.cur = outer; }
+}
+function runCall(g, ent, cb, arg) {
   if (g.scriptsOff) return 0;   // the title screen's backdrop runs no scripts
   const d = g.scene.ents[ent];
   if (d.script < 0 || d.script >= g.scripts.length || g.ents[ent].noscript) return 0;
@@ -259,7 +286,15 @@ export function scriptCall(g, ent, cb, arg) {
   let bp = sp - f.nargs;
   for (let k = f.nargs; k < f.nlocals; k++) st[sp++] = 0;
   let pc = f.addr, a, b;
+  const dbg = g.dbg, lineAt = s.lineAt;
+  let curFn = fn;
+  const frFn = [];
+  if (dbg) { dbg.cur = { call: ++dbg.call, fn, st, bp, frames: () => frFn.slice(0, nf).map((cf, k) => [cf, frPc[k]]) }; }
   for (;;) {
+    if (dbg && lineAt.has(pc)) {
+      dbg.cur.fn = curFn; dbg.cur.bp = bp;
+      dbgEvent(g, dbg, ent, s, lineAt.get(pc), curFn, st, bp, vars, vbase, dbg.cur.frames(), null);
+    }
     if (--budget < 0) { fail(g, ent, s, "too many steps (endless loop?)", pc); { g.vmOps += VM_BUDGET - budget; return 0; } }
     if (sp > VM_STACK - 8) { fail(g, ent, s, "stack overflow", pc); { g.vmOps += VM_BUDGET - budget; return 0; } }
     const op = code[pc++];
@@ -302,9 +337,10 @@ export function scriptCall(g, ent, cb, arg) {
       case O.JZ: a = st[--sp]; pc = a ? pc + 2 : (code[pc] | (code[pc + 1] << 8)); break;
       case O.JNZ: a = st[--sp]; pc = a ? (code[pc] | (code[pc + 1] << 8)) : pc + 2; break;
       case O.CALL:
-        f = s.funcs[code[pc++]];
+        a = code[pc++]; f = s.funcs[a];
         if (nf >= VM_FRAMES || sp + f.nlocals > VM_STACK - 8) { fail(g, ent, s, "calls nested too deep", pc); { g.vmOps += VM_BUDGET - budget; return 0; } }
-        frPc[nf] = pc; frBp[nf] = bp; nf++;
+        frPc[nf] = pc; frBp[nf] = bp; frFn[nf] = curFn; curFn = a; nf++;
+        if (dbg) { dbg.cur.fn = curFn; dbg.cur.bp = sp - f.nargs; }
         bp = sp - f.nargs;
         for (let k = f.nargs; k < f.nlocals; k++) st[sp++] = 0;
         pc = f.addr;
@@ -313,7 +349,8 @@ export function scriptCall(g, ent, cb, arg) {
         a = st[--sp];
         sp = bp;
         if (nf === 0) { g.vmOps += VM_BUDGET - budget; return a; }
-        nf--; pc = frPc[nf]; bp = frBp[nf];
+        nf--; pc = frPc[nf]; bp = frBp[nf]; curFn = frFn[nf];
+        if (dbg) { dbg.cur.fn = curFn; dbg.cur.bp = bp; }
         st[sp++] = a;
         break;
       case O.CALLB: {
@@ -339,5 +376,6 @@ export function scriptCall(g, ent, cb, arg) {
 export function prepareScript(r, name) {
   if (!r || !r.ok) return { ok: false, name };
   return { ok: true, name, code: Uint8Array.from(r.code), funcs: r.funcs, strings: r.strings, lines: r.lines,
-    vars: r.vars, cb: CALLBACKS.map(n => r.callbacks[n] ?? -1) };
+    vars: r.vars, cb: CALLBACKS.map(n => r.callbacks[n] ?? -1),
+    lineAt: new Map((r.lines || []).map(([off, ln]) => [off, ln])) };
 }

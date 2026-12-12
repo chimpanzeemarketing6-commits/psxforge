@@ -52,6 +52,7 @@ export class Game {
     this.scripts = opts.scripts || [];
     this.anims = compileAnims(project);
     this.log = opts.log || (() => {});
+    this.dbg = opts.dbg || null;   // script debugger recorder (vm.js), set per frame by the editor
     this.printBuf = "";
     this.vmOps = 0; this.vmOpsLast = 0;
     this.vars = new Int32Array(4096);

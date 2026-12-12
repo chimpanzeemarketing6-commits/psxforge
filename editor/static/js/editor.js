@@ -621,6 +621,7 @@ function pickBoxes(sx, sy) {
 window.addEventListener("keydown", ev => {
   const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName);
   if (S.game) {
+    if (dbgKey(ev)) return;
     S.keys[ev.code] = true;
     if (ev.code === "Escape") stopPlay();
     if (!typing) ev.preventDefault();
@@ -713,7 +714,8 @@ async function startPlay(fromTitle = false, spawn = null) {
   if (compiled.length) consoleLog(`▶ Play (${compiled.length} script${compiled.length > 1 ? "s" : ""})`, "info");
   S.game = new Game(S.project, scenes, fromTitle ? 0 : S.scene, !fromTitle,
     { audio: S.audio, sfx: sfxIndices(S.project), titleMusic: soundIndex(sounds, S.project.titleMusic),
-      scripts: compiled.map(r => prepareScript(r, r.name)), log: consoleLog, storage: cardStorage() });
+      scripts: compiled.map(r => prepareScript(r, r.name)), log: consoleLog, storage: cardStorage(), dbg: dbgRecorder() });
+  S.dbgPaused = null; S.lastHud = null;
   if (spawn && S.game.player >= 0) {
     S.game.px = spawn[0] << 8; S.game.py = spawn[1] << 8; S.game.pz = spawn[2] << 8;
     S.game.camYaw = Math.round(-S.cam.yaw * 4096 / (2 * Math.PI)) & 4095;
@@ -725,6 +727,8 @@ async function startPlay(fromTitle = false, spawn = null) {
   $("#btnPlay").textContent = "■ Stop";
   document.activeElement.blur();
   S.lastT = performance.now(); S.acc = 0;
+  refreshDebug();
+  dbgFrameEnd();   // a breakpoint in _ready
 }
 // Play mode's memory card: one save per project in localStorage.
 function cardStorage() {
@@ -739,6 +743,9 @@ function cardStorage() {
 
 function stopPlay() {
   S.game = null;
+  S.dbgPaused = null; S.dbgStep = null;
+  if (codeEd) codeEd.ta.readOnly = false;
+  markDebugLines(); refreshDebug();
   if (S.audio) { S.audio.stop(); S.audio = null; }
   $("#playBanner").hidden = true; $("#gizmoBar").hidden = false;
   $("#btnPlay").textContent = "▶ Play";
@@ -746,10 +753,18 @@ function stopPlay() {
 }
 
 function loop(t) {
-  if (S.game) {
+  if (S.game && S.dbgPaused) {
+    // paused in the debugger: keep showing the frame it stopped in
+    if (S.needsRender && S.lastHud && !$("#viewportWrap").hidden) { S.needsRender = false; S.game.render(renderer, S.meshC, S.texC); drawHUD(S.lastHud); }
+  } else if (S.game) {
     S.acc += Math.min(100, t - S.lastT); S.lastT = t;
     let hud = null;
-    while (S.acc >= 1000 / 60) { hud = S.game.step(readInput()); S.acc -= 1000 / 60; }
+    while (S.acc >= 1000 / 60) {
+      dbgFrameStart();
+      hud = S.game.step(readInput()); S.acc -= 1000 / 60;
+      S.lastHud = hud;
+      if (dbgFrameEnd()) { S.acc = 0; break; }
+    }
     if (hud) {
       S.game.render(renderer, S.meshC, S.texC); drawHUD(hud);
       // script cost readout (averaged over half a second)
@@ -1863,6 +1878,8 @@ function showHelp() {
     ["In play: K, U, I, Z / C, Backspace", "○, □, △, L2 / R2, Select (for scripts)"],
     ["Drag in the entity list", "Drop onto another entity to make it a child; onto empty space to unparent"],
     ["Script editor: Tab / Shift+Tab, Ctrl+/", "Indent / dedent, comment lines"],
+    ["Script editor: click a line number", "Set or clear a breakpoint"],
+    ["In play: F8, F10, F11, Shift+F11", "Debugger: pause / continue, step over, step in, step out"],
   ];
   showModal(el("h3", {}, "Keyboard shortcuts"),
     el("table", { class: "keys" }, rows.map(([k, v]) => el("tr", {}, el("td", {}, el("kbd", {}, k)), el("td", {}, v)))));
@@ -2295,7 +2312,7 @@ function scheduleScriptCompile(delay = 300) {
   }, delay);
 }
 function refreshScriptViews() {
-  renderCenterTabs(); renderScriptList(); updateScriptPane(); updateProblems();
+  renderCenterTabs(); renderScriptList(); updateScriptPane(); updateProblems(); refreshDebug();
   // exported vars changed: refresh the inspector (unless the user is typing in it)
   const sig = JSON.stringify([...S.scriptVars].map(([n, v]) => [n, v.filter(x => x.export)]));
   if (sig !== varSig) { varSig = sig; if (!$("#inspector").contains(document.activeElement)) renderInspector(); }
@@ -2353,8 +2370,9 @@ function updateScriptPane(load = false) {
   if (name === null) return;
   const sc = scriptByName(name);
   if (!sc) return showCenter(null);
-  if (!codeEd) codeEd = new CodeEditor($("#codeHost"), { onInput: onScriptInput });
+  if (!codeEd) codeEd = new CodeEditor($("#codeHost"), { onInput: onScriptInput, onGutter: n => toggleBreakpoint(S.centerTab, n) });
   if (load || codeEd.value !== (sc.source || "")) codeEd.setValue(sc.source || "");
+  markDebugLines();
   $("#scriptTitle").textContent = "📜 " + name;
   const r = S.scriptRes.get(name), st = $("#scriptStatus"), ul = $("#scriptErrors");
   if (!r || r.src !== sc.source) { st.className = "dim"; st.textContent = "checking…"; return; }
@@ -2505,6 +2523,162 @@ func _on_enter(other):            # other == the player
     ref ? el("p", { class: "help" }, "Properties: " + Object.keys(ref.props).join(", ") + ". Game values: " + Object.keys(ref.globals).join(", ") + ". Pad buttons for btn()/pressed(): " + ref.constants.filter(c => /^[A-Z][A-Z0-9]+$/.test(c) && c !== "ONE").join(", ") + ".") : null));
 }
 
+// --------------------------------------------------------------- debugger --
+// Play mode records every script line it runs while breakpoints are set (vm.js
+// dbgEvent). After a frame that hit one, the game pauses and the debugger
+// walks through that frame's recorded lines; stepping past its end runs on.
+function bpMap() {
+  if (S.bpsFor !== S.name) {
+    S.bpsFor = S.name; S.bps = new Map();
+    try { for (const [n, l] of JSON.parse(localStorage.getItem("psxforge.bp." + (S.name || "untitled")) || "[]")) S.bps.set(n, new Set(l)); } catch { /* none */ }
+  }
+  return S.bps;
+}
+function saveBps() {
+  localStorage.setItem("psxforge.bp." + (S.name || "untitled"),
+    JSON.stringify([...bpMap()].filter(([n, set]) => set.size && scriptByName(n)).map(([n, set]) => [n, [...set].sort((a, b) => a - b)])));
+}
+const bpCount = () => [...bpMap()].reduce((a, [n, set]) => a + (scriptByName(n) ? set.size : 0), 0);
+const isBp = e => !!bpMap().get(e.script)?.has(e.line);
+function toggleBreakpoint(name, line) {
+  if (!name) return;
+  const set = bpMap().get(name) || new Set();
+  if (!set.has(line)) {
+    // snap to the next line that has code
+    const r = S.scriptRes.get(name), sc = scriptByName(name);
+    if (r && r.ok && sc && r.src === sc.source) {
+      const n = [...new Set((r.lines || []).map(x => x[1]))].sort((a, b) => a - b).find(l => l >= line);
+      if (n === undefined) { toast("There's no code on or after that line."); return; }
+      line = n;
+    }
+  }
+  if (set.has(line)) set.delete(line); else set.add(line);
+  bpMap().set(name, set); saveBps();
+  markDebugLines(); refreshDebug();
+}
+function dbgRecorder() {
+  if (!S.dbgStep && !bpCount()) return null;
+  const d = S.dbgRec || (S.dbgRec = { call: 0 });
+  d.events = []; d.truncated = false; d.cur = null;
+  return d;
+}
+function dbgFrameStart() { if (S.game) S.game.dbg = dbgRecorder(); }
+function dbgFrameEnd() {
+  const d = S.game?.dbg;
+  if (!d || !d.events.length) return false;
+  const ev = d.events;
+  const i = S.dbgStep ? 0 : ev.findIndex(e => e.error || isBp(e));
+  if (i < 0) return false;
+  S.dbgStep = null;
+  S.dbgPaused = { events: ev, i, frame: S.game.frame, truncated: d.truncated };
+  S.game.dbg = null;
+  $("#debugPanel").hidden = false; layoutViewport();
+  showDbgEvent();
+  return true;
+}
+function showDbgEvent() {
+  const P = S.dbgPaused, e = P.events[P.i];
+  if (scriptByName(e.script)) {
+    if (!S.openScripts.includes(e.script)) S.openScripts.push(e.script);
+    if (S.centerTab !== e.script) showCenter(e.script);
+    codeEd.ta.readOnly = true;
+    revealLine(e.line);
+  }
+  markDebugLines(); refreshDebug();
+}
+function revealLine(n) {
+  const lh = parseFloat(getComputedStyle(codeEd.ta).lineHeight) || 18, ta = codeEd.ta;
+  const top = (n - 1) * lh;
+  if (top < ta.scrollTop + lh || top > ta.scrollTop + ta.clientHeight - 2 * lh) ta.scrollTop = Math.max(0, top - ta.clientHeight / 3);
+  codeEd.syncScroll();
+}
+function markDebugLines() {
+  if (!codeEd || S.centerTab === null) return;
+  const e = S.dbgPaused && S.dbgPaused.events[S.dbgPaused.i];
+  codeEd.setDebug(bpMap().get(S.centerTab), e && e.script === S.centerTab ? e.line : 0);
+}
+function dbgNext(mode) {   // "in" | "over" | "out" | "cont"
+  const P = S.dbgPaused;
+  if (!P) return;
+  const ev = P.events, c = ev[P.i];
+  let last = P.i;   // the current call's last recorded line: until then, over/out skip other calls (callbacks it set off)
+  for (let k = P.i + 1; k < ev.length; k++) if (ev[k].call === c.call) last = k;
+  for (let k = P.i + 1; k < ev.length; k++) {
+    const e = ev[k], same = e.call === c.call;
+    if (!same && k < last && mode !== "in" && mode !== "cont") continue;
+    if (mode === "in" || (mode === "over" && (!same || e.depth <= c.depth)) ||
+        (mode === "out" && (!same || e.depth < c.depth)) || (mode === "cont" && (e.error || isBp(e)))) {
+      P.i = k; showDbgEvent(); return;
+    }
+  }
+  // past the end of this frame: run on (a step stops at the next line run)
+  S.dbgStep = mode === "cont" ? null : true;
+  S.dbgPaused = null;
+  if (codeEd) codeEd.ta.readOnly = false;
+  if (mode === "cont" && S.centerTab !== null) showCenter(null);
+  S.lastT = performance.now(); S.acc = 0;
+  markDebugLines(); refreshDebug();
+}
+function dbgPauseNow() { if (S.game && !S.dbgPaused) { S.dbgStep = true; $("#debugPanel").hidden = false; layoutViewport(); refreshDebug(); } }
+function dbgKey(ev) {
+  const act = ev.key === "F8" ? (S.dbgPaused ? () => dbgNext("cont") : dbgPauseNow)
+    : ev.key === "F10" ? () => dbgNext("over") : ev.key === "F11" ? () => dbgNext(ev.shiftKey ? "out" : "in") : null;
+  if (!act) return false;
+  ev.preventDefault(); act(); return true;
+}
+function dbgWatchList() { try { return JSON.parse(localStorage.getItem("psxforge.watch") || "[]"); } catch { return []; } }
+function refreshDebug() {
+  const panel = $("#debugPanel");
+  if (!panel) return;
+  const P = S.dbgPaused, e = P && P.events[P.i], playing = !!S.game;
+  $("#dbgPause").hidden = !!P; $("#dbgContinue").hidden = !P;
+  $("#dbgPause").disabled = !playing;
+  for (const id of ["#dbgOver", "#dbgIn", "#dbgOut"]) $(id).disabled = !P;
+  const n = bpCount();
+  $("#btnDebug").textContent = n ? `Debugger (${n})` : "Debugger";
+  $("#dbgWhere").textContent = P
+    ? `${e.error ? "Error: " + e.error + " — " : isBp(e) ? "Breakpoint — " : ""}${e.script} line ${e.line}, ${e.fn}() of "${e.obj}" · frame ${P.frame} (the view shows the end of this frame)${P.truncated ? " · only the first lines of this frame were recorded" : ""}`
+    : playing ? (S.dbgStep ? "Pausing at the next script line…" : n ? `Running — pauses at ${n} breakpoint${n > 1 ? "s" : ""}` : "Running — click a script's line numbers to add breakpoints")
+    : "Click a line number in a script to set a breakpoint, then press Play.";
+  const kv = (k, v, changed, extra) => el("div", { class: "kv" + (changed ? " changed" : "") }, el("span", {}, k), el("span", { class: "v" }, String(v)), extra || "");
+  // call stack
+  const st = $("#dbgStack"); st.innerHTML = "";
+  if (e) {
+    const frames = [{ fn: e.fn, line: e.line }, ...e.stack.slice().reverse()];
+    frames.forEach((f, k) => st.append(el("div", { class: "frame" + (k ? "" : " top"), title: "Show this line",
+      onclick: () => { if (S.centerTab !== e.script) showCenter(e.script); revealLine(f.line); } }, `${f.fn}()  ${e.script}:${f.line}`)));
+    if (e.error) st.append(el("div", { class: "err" }, "✖ " + e.error));
+  } else st.append(el("div", { class: "dim" }, "—"));
+  // breakpoints
+  const bl = $("#dbgBps"); bl.innerHTML = "";
+  for (const [name, set] of bpMap()) if (scriptByName(name)) for (const line of [...set].sort((a, b) => a - b))
+    bl.append(el("div", { class: "frame", onclick: () => { if (S.game) showCenter(name); else openScript(name, line); if (S.game) revealLine(line); } },
+      `${name}:${line}`, el("span", { class: "x", title: "Remove", onclick: ev => { ev.stopPropagation(); toggleBreakpoint(name, line); } }, "✕")));
+  if (!bl.childNodes.length) bl.append(el("div", { class: "dim" }, "none"));
+  // values, with the ones that changed since the previous line of the same call highlighted
+  let prev = null;
+  if (P) for (let k = P.i - 1; k >= 0; k--) if (P.events[k].call === e.call) { prev = P.events[k]; break; }
+  const changed = (list, name, v) => prev && prev[list].some(([pn, pv]) => pn === name && pv !== v);
+  const fill = (id, list, empty) => {
+    const box = $(id); box.innerHTML = "";
+    if (!e) { box.append(el("div", { class: "dim" }, "—")); return; }
+    for (const [k, v] of e[list]) box.append(kv(k, v, changed(list, k, v)));
+    if (!e[list].length) box.append(el("div", { class: "dim" }, empty));
+  };
+  fill("#dbgLocals", "locals", "no locals here");
+  fill("#dbgVars", "vars", "this script has no variables");
+  fill("#dbgGlobals", "globals", "");
+  $("#dbgVarsHead").textContent = e ? `Variables of “${e.obj}”` : "Script variables";
+  // watch
+  const w = $("#dbgWatch"); w.innerHTML = "";
+  for (const name of dbgWatchList()) {
+    let v = "—";
+    if (e) for (const list of ["locals", "vars", "globals"]) { const hit = e[list].find(([k]) => k === name); if (hit) { v = hit[1]; break; } }
+    w.append(kv(name, e ? (v === "—" ? "not here" : v) : "—", false,
+      el("span", { class: "x", title: "Stop watching", onclick: () => { localStorage.setItem("psxforge.watch", JSON.stringify(dbgWatchList().filter(x => x !== name))); refreshDebug(); } }, "✕")));
+  }
+}
+
 // ---------------------------------------------------------------- console --
 function consoleLog(text, kind = "print") {
   const pre = $("#console");
@@ -2571,6 +2745,20 @@ function wire() {
   $("#apiPanel").hidden = localStorage.getItem("psxforge.api") === "0";
   $("#btnConsole").onclick = () => { const c = $("#consolePanel"); c.hidden = !c.hidden; layoutViewport(); };
   $("#btnCloseConsole").onclick = () => { $("#consolePanel").hidden = true; layoutViewport(); };
+  $("#btnDebug").onclick = () => { const c = $("#debugPanel"); c.hidden = !c.hidden; refreshDebug(); layoutViewport(); };
+  $("#btnCloseDebug").onclick = () => { $("#debugPanel").hidden = true; layoutViewport(); };
+  $("#dbgPause").onclick = dbgPauseNow;
+  $("#dbgContinue").onclick = () => dbgNext("cont");
+  $("#dbgOver").onclick = () => dbgNext("over");
+  $("#dbgIn").onclick = () => dbgNext("in");
+  $("#dbgOut").onclick = () => dbgNext("out");
+  $("#dbgWatchIn").onkeydown = ev => {
+    if (ev.key !== "Enter") return;
+    ev.stopPropagation();
+    const v = ev.target.value.trim();
+    if (/^[A-Za-z_]\w*$/.test(v) && !dbgWatchList().includes(v)) localStorage.setItem("psxforge.watch", JSON.stringify([...dbgWatchList(), v]));
+    ev.target.value = ""; refreshDebug();
+  };
   $("#btnClearConsole").onclick = consoleClear;
   $("#btnMemory").onclick = showMemory;
   const elist = $("#entityList");

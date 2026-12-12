@@ -82,9 +82,11 @@ export function highlightLine(line) {
 // ------------------------------------------------------------- code editor --
 // new CodeEditor(parent, { onInput(text) }) ; .setValue(text) ; .setErrors([{line,col,msg}]) ; .gotoLine(n)
 export class CodeEditor {
-  constructor(parent, { onInput } = {}) {
+  constructor(parent, { onInput, onGutter } = {}) {
     this.onInput = onInput || (() => {});
+    this.onGutter = onGutter || null;   // click on a line number (debugger breakpoints)
     this.errors = [];
+    this.bps = new Set(); this.curLine = 0;
     this.root = document.createElement("div");
     this.root.className = "code";
     this.gutter = document.createElement("div");
@@ -104,6 +106,14 @@ export class CodeEditor {
     this.ta.addEventListener("input", () => { this.render(); this.onInput(this.ta.value); });
     this.ta.addEventListener("scroll", () => this.syncScroll());
     this.ta.addEventListener("keydown", ev => this.key(ev));
+    this.gutter.addEventListener("click", ev => {
+      const n = +ev.target.dataset?.line;
+      if (n && this.onGutter) this.onGutter(n);
+    });
+  }
+  setDebug(bps, curLine = 0) {
+    this.bps = bps || new Set(); this.curLine = curLine;
+    this.render();
   }
   get value() { return this.ta.value; }
   setValue(text) {
@@ -123,13 +133,17 @@ export class CodeEditor {
     for (const e of this.errors) if (!errLines.has(e.line)) errLines.set(e.line, e.msg);
     this.pre.innerHTML = lines.map((l, i) => {
       const h = highlightLine(l);
+      if (i + 1 === this.curLine) return `<span class="curline">${h || " "}</span>`;
       return errLines.has(i + 1) ? `<span class="errline">${h || " "}</span>` : h;
     }).join("\n") + "\n\n";
     this.gutter.innerHTML = "";
     lines.forEach((_, i) => {
       const d = document.createElement("div");
-      d.textContent = i + 1;
+      d.textContent = i + 1; d.dataset.line = i + 1;
+      if (this.onGutter) d.title = "Click to set or clear a breakpoint";
       if (errLines.has(i + 1)) { d.className = "err"; d.title = errLines.get(i + 1); }
+      if (this.bps.has(i + 1)) d.classList.add("bp");
+      if (i + 1 === this.curLine) d.classList.add("cur");
       this.gutter.append(d);
     });
     const pad = document.createElement("div"); pad.style.height = "40px";

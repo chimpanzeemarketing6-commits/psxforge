@@ -629,6 +629,7 @@ class Compiler:
             self.push(0)
             self.emit("RET")
             fi["nlocals"] = ctx.nlocals
+            fi["locals"] = sorted(ctx.locals, key=ctx.locals.get)   # names by slot, for the debugger
         if len(self.code) > 65000:
             raise ScriptError("script is too long")
         for name in self.funcs:

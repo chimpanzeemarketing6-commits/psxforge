@@ -62,7 +62,11 @@ const scenes = p.scenes.map(s => compileScene(s, p.meshes, sounds, p.scenes.leng
 const jsOut = [];
 const g = new Game(p, scenes, 0, false, { audio: { play() {}, music() {} },
   sfx: [], scripts: compiled.map(r => prepareScript(r, r.name)), log: t => jsOut.push(t), storage });
+// PARITY_DEBUGGER=1: record script lines like the editor's debugger does, to check recording changes nothing
+const recorder = process.env.PARITY_DEBUGGER ? { call: 0, events: [] } : null;
+let recorded = 0;
 for (const m of inputs) {
+  if (recorder) { recorded += recorder.events.length; recorder.events = []; g.dbg = recorder; }
   const inp = { stickX: 0, stickY: 0 };
   for (const k in BITS) inp[k] = !!(m & BITS[k]);
   const hud = g.step(inp);
@@ -89,4 +93,4 @@ if (JSON.stringify(cCard) !== JSON.stringify(jsCard)) {
   process.exit(1);
 }
 if (jsWrites || cCard) console.log(`card: ${jsWrites} saves this run, record ${cCard ? cCard.slice(1, 5).join(",") + " g0=" + cCard[5] : "none"}`);
-console.log(`parity OK: ${inputs.length} frames, ${c.filter(l => l.startsWith("F ")).length} states identical${diffs ? `, ${diffs} HUD differences` : ""}`);
+console.log(`parity OK: ${inputs.length} frames, ${c.filter(l => l.startsWith("F ")).length} states identical${recorder ? `, ${recorded} script lines recorded` : ""}${diffs ? `, ${diffs} HUD differences` : ""}`);

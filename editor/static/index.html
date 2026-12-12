@@ -124,6 +124,7 @@
     <div id="statusbar">
       <button id="btnProblems" class="good">✔ No problems</button>
       <button id="btnConsole" title="Script output">Console</button>
+      <button id="btnDebug" title="Script debugger: click a line number in a script to set a breakpoint">Debugger</button>
       <button id="btnMemory" title="PS1 memory use (RAM, video and sound memory)">RAM</button>
       <span id="stats"></span>
       <span class="hint">Click select · Drag move (Shift = up/down) · Right-drag orbit · Middle-drag pan · Wheel zoom · Press ? for all shortcuts</span>
@@ -137,6 +138,21 @@
     <div id="consolePanel" hidden>
       <div class="loghead"><b>Console</b><span class="dim">print() output and script errors from Play mode</span><button id="btnClearConsole" class="mini">Clear</button><button id="btnCloseConsole">✕</button></div>
       <pre id="console"></pre>
+    </div>
+    <div id="debugPanel" hidden>
+      <div class="loghead"><b>Debugger</b><span id="dbgWhere" class="dim"></span>
+        <button id="dbgPause" title="Pause at the next script line (F8)">⏸ Pause</button>
+        <button id="dbgContinue" title="Run to the next breakpoint (F8)">▶ Continue</button>
+        <button id="dbgOver" title="Next line, stepping over calls (F10)">Step over</button>
+        <button id="dbgIn" title="Next line, into calls (F11)">Step in</button>
+        <button id="dbgOut" title="Run until this function returns (Shift+F11)">Step out</button>
+        <button id="btnCloseDebug">✕</button></div>
+      <div id="dbgBody">
+        <div><h4>Call stack</h4><div id="dbgStack"></div><h4>Breakpoints</h4><div id="dbgBps"></div></div>
+        <div><h4>Locals</h4><div id="dbgLocals"></div><h4>Watch</h4><div id="dbgWatch"></div><input id="dbgWatchIn" placeholder="add a name to watch…"></div>
+        <div><h4 id="dbgVarsHead">Script variables</h4><div id="dbgVars"></div></div>
+        <div><h4>Game globals</h4><div id="dbgGlobals"></div></div>
+      </div>
     </div>
     <div id="logPanel" hidden>
       <div class="loghead"><b>Build output</b><span id="downloads"></span><button id="btnCloseLog">✕</button></div>
