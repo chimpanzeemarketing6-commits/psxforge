@@ -44,7 +44,7 @@ OPS = ["NOP", "PUSH8", "PUSH16", "PUSH32", "POP", "DUP", "LDL", "STL", "LDV", "S
        "ADD", "SUB", "MUL", "DIV", "MOD", "EQ", "NE", "LT", "LE", "GT", "GE",
        "BAND", "BOR", "BXOR", "SHL", "SHR", "NEG", "NOT",
        "JMP", "JZ", "JNZ", "CALL", "RET", "CALLB", "SELF", "PLAYER",
-       "PRINTS", "PRINTI", "PRINTNL"]
+       "PRINTS", "PRINTI", "PRINTNL", "LDVI", "STVI"]
 OP = {n: i for i, n in enumerate(OPS)}
 
 # Entity properties: name -> (id, writable)
@@ -116,7 +116,7 @@ CALLBACKS = ["_ready", "_process", "_on_enter", "_on_exit", "_on_interact", "_on
 KEYWORDS = {"var", "export", "func", "if", "elif", "else", "while", "for", "in", "range",
             "return", "pass", "break", "continue", "and", "or", "not", "self", "player"}
 MAX_LOCALS = 64
-MAX_VARS = 128
+MAX_VARS = 255          # object variables, array slots included
 
 
 class ScriptError(Exception):
@@ -175,7 +175,7 @@ TOKEN_RE = re.compile(r"""
     (?P<num>0x[0-9a-fA-F]+|\d+) |
     (?P<str>"(?:[^"\\\n]|\\.)*") |
     (?P<name>[A-Za-z_][A-Za-z0-9_]*) |
-    (?P<op>\+=|-=|\*=|/=|%=|==|!=|<=|>=|<<|>>|[-+*/%<>=(),.:&|^~]) |
+    (?P<op>\+=|-=|\*=|/=|%=|==|!=|<=|>=|<<|>>|[-+*/%<>=(),.:&|^~\[\]]) |
     (?P<bad>.)
 """, re.X)
 
@@ -291,11 +291,28 @@ class Parser:
                 exp = bool(self.accept("KW", "export"))
                 self.expect("KW", "var")
                 name = self.expect("NAME", what="a variable name")
+                size = None
+                if self.accept("OP", "["):             # var items[8]
+                    size = self.expr()
+                    self.expect("OP", "]")
                 init = None
                 if self.accept("OP", "="):
-                    init = self.expr()
+                    if size is not None and self.at("OP", "["):
+                        lt = self.next()
+                        vals = []
+                        if not self.at("OP", "]"):
+                            vals.append(self.expr())
+                            while self.accept("OP", ","):
+                                vals.append(self.expr())
+                        self.expect("OP", "]")
+                        init = ("list", lt.line, lt.col, vals)
+                    elif self.at("OP", "["):
+                        t = self.peek()
+                        raise ScriptError(f"a list needs an array: var {name.val}[size] = [...]", t.line, t.col)
+                    else:
+                        init = self.expr()
                 self.expect("NL", what="end of line")
-                items.append(("var", tok.line, tok.col, name.val, init, exp))
+                items.append(("var", tok.line, tok.col, name.val, init, exp, size))
             elif self.at("KW", "func"):
                 self.next()
                 name = self.expect("NAME", what="a function name")
@@ -398,8 +415,8 @@ class Parser:
         for op in ("=", "+=", "-=", "*=", "/=", "%="):
             if self.at("OP", op):
                 optok = self.next()
-                if e[0] not in ("name", "attr"):
-                    raise ScriptError("can only assign to a variable or property", optok.line, optok.col)
+                if e[0] not in ("name", "attr", "index"):
+                    raise ScriptError("can only assign to a variable, array item or property", optok.line, optok.col)
                 return ("assign", tok.line, tok.col, e, op, self.expr())
         return ("expr", tok.line, tok.col, e)
 
@@ -479,6 +496,13 @@ class Parser:
                 t = self.next()
                 name = self.expect("NAME", what="a property name")
                 e = ("attr", t.line, t.col, e, name.val)
+            elif self.at("OP", "["):
+                t = self.next()
+                if e[0] != "name":
+                    raise ScriptError("only an array variable can be indexed, e.g. items[i]", t.line, t.col)
+                idx = self.expr()
+                self.expect("OP", "]")
+                e = ("index", t.line, t.col, e[3], idx)
             else:
                 return e
 
@@ -554,6 +578,7 @@ class Compiler:
         self.code = bytearray()
         self.strings = []
         self.vars = {}           # name -> index
+        self.arrays = {}         # name -> (first slot, size)
         self.var_info = []       # [{name, default, export, line}]
         self.funcs = {}          # name -> index
         self.func_info = []      # [{name, nargs, nlocals, addr}]
@@ -622,11 +647,31 @@ class Compiler:
         # declarations first so functions can call each other in any order
         for it in items:
             if it[0] == "var":
-                _, line, col, name, init, exp = it
+                _, line, col, name, init, exp, size = it
                 self.check_name(name, line, col, "variable")
-                if name in self.vars:
+                if name in self.vars or name in self.arrays:
                     raise ScriptError(f"variable '{name}' is declared twice", line, col)
-                if len(self.vars) >= MAX_VARS:
+                if size is not None:
+                    n = self.const(size)
+                    if exp:
+                        raise ScriptError("an array can't be exported; export single variables", line, col)
+                    if n < 1 or len(self.var_info) + n > MAX_VARS:
+                        raise ScriptError(f"array size must be 1 or more, and all variables together at most {MAX_VARS} numbers", line, col)
+                    vals = []
+                    if init is not None:
+                        if init[0] != "list":
+                            raise ScriptError(f"start an array with a list in brackets, e.g. var {name}[3] = [1, 2, 3]", line, col)
+                        vals = [self.const(v) for v in init[3]]
+                        if len(vals) > n:
+                            raise ScriptError(f"{len(vals)} starting values for an array of {n}", line, col)
+                    self.arrays[name] = (len(self.var_info), n)
+                    for k in range(n):
+                        self.var_info.append({"name": f"{name}[{k}]", "default": vals[k] if k < len(vals) else 0,
+                                              "export": False, "line": line})
+                    continue
+                if init is not None and init[0] == "list":
+                    raise ScriptError(f"only arrays start with a list; did you mean var {name}[{len(init[3])}] = [...]?", line, col)
+                if len(self.var_info) >= MAX_VARS:
                     raise ScriptError(f"too many variables (max {MAX_VARS})", line, col)
                 self.vars[name] = len(self.var_info)
                 self.var_info.append({"name": name, "default": self.const(init) if init else 0,
@@ -636,7 +681,7 @@ class Compiler:
                 self.check_name(name, line, col, "function")
                 if name in self.funcs:
                     raise ScriptError(f"function '{name}' is declared twice", line, col)
-                if name in self.vars:
+                if name in self.vars or name in self.arrays:
                     raise ScriptError(f"'{name}' is already a variable", line, col)
                 if len(set(args)) != len(args):
                     raise ScriptError("two arguments have the same name", line, col)
@@ -672,6 +717,8 @@ class Compiler:
                                       f"({', '.join(CALLBACKS)})"})
 
     def check_name(self, name, line, col, what):
+        if name == "len":
+            raise ScriptError(f"'len' is a built-in function; pick another {what} name", line, col)
         if name in PROPS:
             raise ScriptError(f"'{name}' is an object property; pick another {what} name", line, col)
         if name in GLOBALS:
@@ -701,7 +748,7 @@ class Compiler:
         if k == "local":
             _, line, col, name, init = s
             self.check_name(name, line, col, "variable")
-            if name in self.vars:
+            if name in self.vars or name in self.arrays:
                 self.warnings.append({"line": line, "col": col, "msg": f"local '{name}' hides the object variable of the same name"})
             if init is not None:
                 self.expr(init, ctx)
@@ -721,6 +768,17 @@ class Compiler:
                     self.expr(val, ctx)
                     self.emit(self.arith(op[0]))
                 store()
+            elif target[0] == "index":                    # items[i]
+                base, n = self.array(target[3], target[1], target[2])
+                self.expr(target[4], ctx)
+                if op != "=":
+                    self.emit("DUP")
+                    self.emit("LDVI", self.u8(base), self.u8(n))
+                    self.expr(val, ctx)
+                    self.emit(self.arith(op[0]))
+                else:
+                    self.expr(val, ctx)
+                self.emit("STVI", self.u8(base), self.u8(n))
             else:                                         # obj.prop
                 _, l2, c2, obj, prop = target
                 pid, wr = self.prop(prop, l2, c2)
@@ -815,6 +873,13 @@ class Compiler:
     def arith(self, ch):
         return {"+": "ADD", "-": "SUB", "*": "MUL", "/": "DIV", "%": "MOD"}[ch]
 
+    def array(self, name, line, col):
+        if name not in self.arrays:
+            if name in self.vars:
+                raise ScriptError(f"'{name}' is not an array (declare it with var {name}[size])", line, col)
+            raise ScriptError(f"unknown array '{name}' (declare it with var {name}[size])", line, col)
+        return self.arrays[name]
+
     def prop(self, name, line, col):
         if name not in PROPS:
             raise ScriptError(f"objects have no property '{name}' (they have {', '.join(PROPS)})", line, col)
@@ -840,6 +905,8 @@ class Compiler:
             return (lambda: self.emit("STG", self.u8(gid))), (lambda: self.emit("LDG", self.u8(gid)))
         if name in CONSTANTS:
             raise ScriptError(f"can't assign to the constant '{name}'", line, col)
+        if name in self.arrays:
+            raise ScriptError(f"'{name}' is an array; set one item with {name}[i] = ...", line, col)
         raise ScriptError(f"unknown variable '{name}' (declare it with 'var {name} = ...')", line, col)
 
     def print_call(self, e, ctx):
@@ -874,6 +941,8 @@ class Compiler:
                 self.emit("LDG", self.u8(GLOBALS[name][0]))
             elif name in CONSTANTS:
                 self.push(CONSTANTS[name])
+            elif name in self.arrays:
+                raise ScriptError(f"'{name}' is an array; use {name}[i] for one item or len({name}) for its size", e[1], e[2])
             elif name in self.funcs or name in BUILTINS:
                 raise ScriptError(f"'{name}' is a function; call it with {name}(...)", e[1], e[2])
             else:
@@ -910,6 +979,10 @@ class Compiler:
             self.emit("POP")
             self.expr(e[4], ctx)
             self.patch(j)
+        elif k == "index":
+            base, n = self.array(e[3], e[1], e[2])
+            self.expr(e[4], ctx)
+            self.emit("LDVI", self.u8(base), self.u8(n))
         elif k == "call":
             self.call(e, ctx)
         else:
@@ -919,6 +992,11 @@ class Compiler:
         _, line, col, name, args = e
         if name == "print":
             raise ScriptError("print() doesn't return a value; use it on its own line", line, col)
+        if name == "len":
+            if len(args) != 1 or args[0][0] != "name":
+                raise ScriptError("len(array) takes the name of an array", line, col)
+            self.push(self.array(args[0][3], args[0][1], args[0][2])[1])
+            return
         if name in self.funcs:
             fi = self.func_info[self.funcs[name]]
             if len(args) != fi["nargs"]:
@@ -989,7 +1067,7 @@ def api_reference():
     """Everything the editor needs for highlighting, autocomplete and help."""
     return {"keywords": sorted(KEYWORDS), "props": {k: v[1] for k, v in PROPS.items()},
             "globals": {k: v[1] for k, v in GLOBALS.items()},
-            "builtins": {k: v[4] for k, v in BUILTINS.items()}, "constants": sorted(CONSTANTS),
+            "builtins": {**{k: v[4] for k, v in BUILTINS.items()}, "len": "len(array): how many items it holds"}, "constants": sorted(CONSTANTS),
             "callbacks": CALLBACKS}
 
 

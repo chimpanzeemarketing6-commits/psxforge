@@ -18,7 +18,7 @@ export const RAM_USABLE = RAM_TOTAL - RAM_KERNEL - RAM_STACK;
 // engine.c + libpsn00b code, plus the engine's static buffers (2 x 96 KB
 // drawing packets, 2 x 8 KB ordering tables, script variables, entity state).
 // Measured: demo.elf text+data+bss minus scene_data.o.
-export const ENGINE_BYTES = 340624;
+export const ENGINE_BYTES = 340788;
 export const VRAM_TOTAL = 1024 * KB;
 const VRAM_FRAMEBUFFERS = 2 * 320 * 240 * 2;  // double-buffered 320x240, 16-bit
 const VRAM_FONT = 4 * 128 * 2 + 256 * 2;      // debug font (FntLoad) + its CLUT, approx.

@@ -1431,7 +1431,7 @@ enum { OP_NOP, OP_PUSH8, OP_PUSH16, OP_PUSH32, OP_POP, OP_DUP, OP_LDL, OP_STL, O
        OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
        OP_BAND, OP_BOR, OP_BXOR, OP_SHL, OP_SHR, OP_NEG, OP_NOT,
        OP_JMP, OP_JZ, OP_JNZ, OP_CALL, OP_RET, OP_CALLB, OP_SELF, OP_PLAYER,
-       OP_PRINTS, OP_PRINTI, OP_PRINTNL };
+       OP_PRINTS, OP_PRINTI, OP_PRINTNL, OP_LDVI, OP_STVI };
 
 static inline int ang_to_deg(int a) { int d = ((a & 4095) * 360 + 2048) >> 12; return d >= 360 ? d - 360 : d; }
 static inline int deg_to_ang(int32_t d) { return (d * 4096) / 360; }
@@ -1690,6 +1690,13 @@ __attribute__((noinline)) static int32_t script_call(int ent, int cb, int32_t ar
 		case OP_STL: st[bp + code[pc]] = POP(); pc++; break;
 		case OP_LDV: PUSH(vars[code[pc]]); pc++; break;
 		case OP_STV: vars[code[pc]] = POP(); pc++; break;
+		case OP_LDVI:                     /* items[i]: base, size; index on the stack */
+		case OP_STVI:
+			if (op == OP_STVI) b = POP();
+			a = POP();
+			if ((uint32_t)a >= code[pc + 1]) { script_fail(ent, s, "array index out of range", pc - 1); LEAVE(0); }
+			if (op == OP_LDVI) PUSH(vars[code[pc] + a]); else vars[code[pc] + a] = b;
+			pc += 2; break;
 		case OP_LDG: PUSH(glob_get(code[pc])); pc++; break;
 		case OP_STG: glob_set(code[pc], POP()); pc++; break;
 		case OP_LDP: PUSH(prop_get(ent, code[pc])); pc++; break;

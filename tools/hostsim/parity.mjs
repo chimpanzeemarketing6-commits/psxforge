@@ -105,6 +105,9 @@ const c = cOut.filter(l => l !== ""), j = jsOut;
 let diffs = 0;
 for (let i = 0; i < Math.max(c.length, j.length); i++) {
   if (c[i] === j[i]) continue;
+  // script errors: the PS1 names the code offset, Play mode the line and object name
+  const errKey = l => l?.startsWith("script error:") ? l.replace(/ \((object|line) .*$/, "").replace(/ line \d+$/, "") : null;
+  if (errKey(c[i]) && errKey(c[i]) === errKey(j[i])) continue;
   if (c[i]?.startsWith("H ") && j[i]?.startsWith("H ")) { if (++diffs < 4) console.log(`HUD differs at line ${i}:\n  C : ${c[i]}\n  JS: ${j[i]}`); continue; }
   console.log(`MISMATCH at output line ${i}:\n  C : ${(c[i] || "<end>").slice(0, 400)}\n  JS: ${(j[i] || "<end>").slice(0, 400)}`);
   if (c[i]?.startsWith("F ") && j[i]?.startsWith("F ")) {

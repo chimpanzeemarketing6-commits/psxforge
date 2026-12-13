@@ -11,7 +11,7 @@ const OPS = ["NOP", "PUSH8", "PUSH16", "PUSH32", "POP", "DUP", "LDL", "STL", "LD
   "ADD", "SUB", "MUL", "DIV", "MOD", "EQ", "NE", "LT", "LE", "GT", "GE",
   "BAND", "BOR", "BXOR", "SHL", "SHR", "NEG", "NOT",
   "JMP", "JZ", "JNZ", "CALL", "RET", "CALLB", "SELF", "PLAYER",
-  "PRINTS", "PRINTI", "PRINTNL"];
+  "PRINTS", "PRINTI", "PRINTNL", "LDVI", "STVI"];
 const O = Object.fromEntries(OPS.map((n, i) => [n, i]));
 const VM_STACK = 160, VM_FRAMES = 16, VM_BUDGET = 20000, FP = 8, COYOTE = 6;
 const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4];
@@ -331,6 +331,13 @@ function runCall(g, ent, cb, arg) {
       case O.STL: st[bp + code[pc]] = st[--sp]; pc++; break;
       case O.LDV: st[sp++] = vars[vbase + code[pc]]; pc++; break;
       case O.STV: vars[vbase + code[pc]] = st[--sp]; pc++; break;
+      case O.LDVI: case O.STVI: {    // items[i]: base, size; index on the stack
+        if (op === O.STVI) b = st[--sp];
+        a = st[--sp];
+        if ((a >>> 0) >= code[pc + 1]) { fail(g, ent, s, "array index out of range", pc - 1); { g.vmOps += VM_BUDGET - budget; return 0; } }
+        if (op === O.LDVI) st[sp++] = vars[vbase + code[pc] + a]; else vars[vbase + code[pc] + a] = b;
+        pc += 2; break;
+      }
       case O.LDG: st[sp++] = globGet(g, code[pc]); pc++; break;
       case O.STG: globSet(g, code[pc], st[--sp]); pc++; break;
       case O.LDP: st[sp++] = propGet(g, ent, code[pc]); pc++; break;
