@@ -163,6 +163,7 @@ static int32_t  script_vars[MAX_SCRIPT_VARS];
 static uint32_t rng_state = 12345;
 static int32_t script_call(int ent, int cb, int32_t arg);
 static uint8_t scripts_off;
+static int frozen_by = -1;     /* freeze(true): only this object's _process runs */
 
 /* ---- Small helpers ------------------------------------------------------ */
 
@@ -1153,7 +1154,7 @@ static void scene_load(int idx) {
 	collected = to_collect = 0;
 	keys = 0;
 	msg_text = 0; msg_timer = 0;
-	talk_n = 0;
+	talk_n = 0; frozen_by = -1;
 	int n = scene->nents < MAX_ENTS ? scene->nents : MAX_ENTS;
 	for (int i = 0; i < n; i++) {
 		const PFEntityDef *d = &scene->ents[i];
@@ -1291,8 +1292,8 @@ static void apply_save(void) {
 static void hurt_player(void) {
 	if (state != ST_PLAY) return;
 	sfx(SFX_HURT);
-	lives--;
-	state = lives > 0 ? ST_DEAD : ST_GAMEOVER;
+	if (!(pf_game.flags & GAME_RPG)) lives--;   /* RPG: back to the checkpoint, no lives */
+	state = lives > 0 || (pf_game.flags & GAME_RPG) ? ST_DEAD : ST_GAMEOVER;
 	state_timer = 0;
 }
 
@@ -1659,6 +1660,8 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 	case 43: if (a[0] >= 0 && a[0] < SAVE_SLOTS) cur_slot = a[0]; return cur_slot;
 	case 44: return slot_used(a[0]);
 	case 45: return slot_used(a[0]) && (uint32_t)a[1] < SAVE_GLOBALS ? slot_rec(a[0])[6 + a[1]] : 0;
+	case 46: frozen_by = a[0] ? self : -1; return 0;
+	case 47: return frozen_by >= 0;
 	case 42:
 		if (win_n < MAX_WIN && a[2] > 0 && a[3] > 0) {
 			win_r[win_n][0] = a[0]; win_r[win_n][1] = a[1]; win_r[win_n][2] = a[2]; win_r[win_n][3] = a[3]; win_n++;
@@ -1668,7 +1671,7 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 	return 0;
 }
 
-static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4, 1, 1, 2 };
+static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4, 1, 1, 2, 1, 0 };
 
 static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 	printf("script error: %s in '%s' (object %d, at %d)\n", why, s->name, ent, pc);
@@ -1793,6 +1796,7 @@ static void update_entities(void) {
 		const PFEntityDef *d = &scene->ents[i];
 		EntState *e = &ents[i];
 		e->ox = e->x; e->oy = e->y; e->oz = e->z;
+		if (frozen_by >= 0) continue;               /* freeze(): the world stands still */
 		if (d->behavior == BEH_FALLING && !e->active) {
 			/* respawn fallen platforms after 3 seconds */
 			if (++e->t > 180) { e->active = 1; e->mode = 0; e->t = 0; e->x = e->x0; e->y = e->y0; e->z = e->z0; e->ax = e->ay = e->az = 0; }
@@ -1876,7 +1880,7 @@ static void update_entities(void) {
 	}
 	if (state == ST_PLAY)
 		for (int i = 0; i < scene->nents; i++)
-			if (ents[i].active) script_call(i, CB_PROCESS, 0);
+			if (ents[i].active && (frozen_by < 0 || i == frozen_by)) script_call(i, CB_PROCESS, 0);
 	update_tree();
 	for (int i = 0; i < scene->nents; i++) {
 		EntState *e = &ents[i];
@@ -1940,7 +1944,8 @@ static void update_player(void) {
 	if (wx || wz) pface = iatan2(wx, wz);
 
 	/* Jumping: buffered press, coyote time, variable height */
-	if (PRESSED(PAD_CROSS)) jump_buf = JUMP_BUFFER;
+	if (pf_game.flags & GAME_RPG) jump_buf = 0;   /* X talks and confirms instead */
+	else if (PRESSED(PAD_CROSS)) jump_buf = JUMP_BUFFER;
 	else if (jump_buf) jump_buf--;
 	if (jump_buf && air_time <= COYOTE) {
 		pvy = -(jump << FP);
@@ -2050,6 +2055,7 @@ static void update_player(void) {
 				sfx(SFX_STOMP);
 				break;
 			}
+			if (pf_game.flags & GAME_RPG) break;   /* enemies start battles from their scripts */
 			hurt_player();
 			return;
 		case BEH_HAZARD:
@@ -2225,8 +2231,7 @@ int main(void) {
 
 		case ST_PLAY:
 			update_entities();
-			update_player();
-			update_player2();
+			if (frozen_by < 0) { update_player(); update_player2(); }
 			update_tree();      /* children of the players follow them */
 			if (msg_timer > 0) msg_timer--;
 			if (pending_scene >= 0) {

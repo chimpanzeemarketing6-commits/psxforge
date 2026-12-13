@@ -213,6 +213,30 @@ By default everything is compiled into the program. Ticking **Load data from CD*
 - **Object library** (Assets tab): select objects and press **+ Add selection to library** (or **Add to library** in the Inspector). The objects, their children and everything they use are kept in the `library/` folder next to your projects, so any project can place them: click an item to put a copy at the view centre. It works like the clipboard, but lasts.
 - **New** offers a **Starter level** (ground, player and goal), a **Blank** stage, the **examples** that ship with PSXForge, and **your templates**. **Game settings → Save as template…** saves the current project, CD audio included, as a template in `templates/`.
 
+## RPG mode
+
+Set **Game settings → Game style** to **RPG** for games played by walking around and talking rather than jumping:
+
+- ✕ doesn't jump. It is free for talking (`_on_interact()`), confirming menu choices and your own scripts.
+- Touching an enemy does no harm. Patrol and chaser enemies still walk around, so you can use them as wandering monsters and start a battle from a script.
+- There are no lives and no game over. Falling out of the level or touching spikes still puts the player back at the last checkpoint.
+- The lives, score and coins lines are hidden, so the screen is yours to draw on with `draw_box`, `draw_text` and `draw_num`.
+
+**Pausing the world for a menu or battle:** `freeze(1)` stops the player and every other object; only the script that called it keeps running its `_process()`, and it can still read buttons and draw. `freeze(0)` lets everything move again, and `frozen()` says whether the world is frozen. Freezing works in every game style and ends when a new level starts.
+
+```
+var open = 0
+
+func _process():
+    if pressed(TRIANGLE):
+        open = 1 - open
+        freeze(open)
+    if open:
+        draw_box(40, 40, 140, 54)
+        draw_text(56, 52, "ITEMS")
+        draw_text(56, 68, "SAVE")
+```
+
 ## Slopes and pushable boxes
 
 **Slopes:** tick **Slope** on a solid static object (the **Ramp** from the Add list has it already) and players walk up and down it instead of bumping into its side. The top of its collision box rises from the low side to the high side. The high side is the side where the mesh's highest vertices are, so any ramp-shaped model works at any 90° turn. Players are lifted up to 24 units per step and stay stuck to the slope on the way down. At the top they step onto a platform of the same height.

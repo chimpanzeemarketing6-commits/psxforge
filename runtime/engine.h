@@ -261,6 +261,7 @@ typedef struct {
 #define GAME_CONTINUE   0x08   /* title screen offers CONTINUE when a save exists */
 #define GAME_AUTOSAVE   0x10   /* save after each stage clear                 */
 #define GAME_NO_HUD     0x20   /* no lives/score/coins lines (scripts draw their own) */
+#define GAME_RPG        0x40   /* RPG controls: no jumping, no lives or game over */
 
 /* ---- Memory card (GAME_SAVES) ------------------------------------------ *
  * One 8 KB block, file pf_save_name ("bu00:BASLUS-....."). It starts with

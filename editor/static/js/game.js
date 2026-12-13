@@ -51,6 +51,8 @@ export class Game {
   //         storage: {load() -> array|null, save(array) -> bool} (the memory card) }
   constructor(project, scenes, startScene = 0, skipTitle = true, opts = {}) {
     this.project = project;
+    this.rpg = project.style === "rpg";   // RPG controls: no jumping, no lives or game over
+    this.frozenBy = -1;
     this.scenes = scenes;           // compiled scenes
     this.audio = opts.audio || null;
     this.sfxMap = opts.sfx || [];
@@ -102,7 +104,7 @@ export class Game {
     const sc = this.scene = this.scenes[idx];
     this.player = -1; this.p2Ent = -1; this.collected = 0; this.toCollect = 0; this.keys = 0;
     this.msgText = null; this.msgTimer = 0;
-    this.talkQ = [];
+    this.talkQ = []; this.frozenBy = -1;
     this.ents = sc.ents.map((d, i) => {
       if (d.behavior === B.PLAYER && this.player < 0) this.player = i;
       if (d.behavior === B.PLAYER2 && this.p2Ent < 0) this.p2Ent = i;
@@ -226,8 +228,8 @@ export class Game {
   hurt() {
     if (this.state !== ST.PLAY) return;
     this.sfx(SFX.HURT);
-    this.lives--;
-    this.state = this.lives > 0 ? ST.DEAD : ST.GAMEOVER;
+    if (!this.rpg) this.lives--;
+    this.state = this.lives > 0 || this.rpg ? ST.DEAD : ST.GAMEOVER;
     this.timer = 0;
   }
 
@@ -452,6 +454,7 @@ export class Game {
     for (let i = 0; i < this.ents.length; i++) {
       const d = sc.ents[i], e = this.ents[i];
       e.ox = e.x; e.oy = e.y; e.oz = e.z;
+      if (this.frozenBy >= 0) continue;
       if (d.behavior === B.FALLING && !e.active) {
         if (++e.t > 180) { e.active = true; e.mode = 0; e.t = 0; e.x = e.x0; e.y = e.y0; e.z = e.z0; e.ax = e.ay = e.az = 0; }
         continue;
@@ -521,7 +524,7 @@ export class Game {
       else { e.ax = e.ay = e.az = 0; e.arx = e.ary = e.arz = 0; e.scale = d.scale; }
     }
       if (this.state === ST.PLAY)
-      for (let i = 0; i < this.ents.length; i++) if (this.ents[i].active) scriptCall(this, i, CB.PROCESS, 0);
+      for (let i = 0; i < this.ents.length; i++) if (this.ents[i].active && (this.frozenBy < 0 || i === this.frozenBy)) scriptCall(this, i, CB.PROCESS, 0);
     updateTree(this);
     for (const e of this.ents) { e.dx = e.x - e.ox; e.dy = e.y - e.oy; e.dz = e.z - e.oz; }
   }
@@ -545,7 +548,7 @@ export class Game {
     this.pvz = Math.trunc((wz * speed << FP) / 127);
     if (wx || wz) this.pface = iatan2(wx, wz);
 
-    if (pressed("cross")) this.jumpBuf = JUMP_BUFFER;
+    if (this.rpg) this.jumpBuf = 0; else if (pressed("cross")) this.jumpBuf = JUMP_BUFFER;
     else if (this.jumpBuf) this.jumpBuf--;
     if (this.jumpBuf && this.airTime <= COYOTE) {
       this.pvy = -(jump << FP);
@@ -631,6 +634,7 @@ export class Game {
             this.sfx(SFX.STOMP);
             break;
           }
+          if (this.rpg) break;
           this.hurt();
           return;
         case B.HAZARD: this.hurt(); return;
@@ -765,7 +769,7 @@ export class Game {
 
   drawHud() {
     const sc = this.scene;
-    if (!this.project.hideHud) {
+    if (!this.project.hideHud && !this.rpg) {
       this.text(8, 12, sc.name);
       this.text(8, 20, `LIVES ${this.lives}  SCORE ${this.score}`);
       let line = "";
@@ -821,8 +825,8 @@ export class Game {
         if (pressed("start") || pressed("cross")) { this.sfx(SFX.SELECT); this.startGame(); }
         break;
       case ST.PLAY:
-        this.updateEntities(); this.updatePlayer(inp, pressed);
-        this.updatePlayer2();
+        this.updateEntities();
+        if (this.frozenBy < 0) { this.updatePlayer(inp, pressed); this.updatePlayer2(); }
         updateTree(this);
         if (this.msgTimer > 0) this.msgTimer--;
         if (this.pendingScene >= 0) {

@@ -46,6 +46,7 @@ GAME_SAVES = 0x04
 GAME_CONTINUE = 0x08
 GAME_AUTOSAVE = 0x10
 GAME_NO_HUD = 0x20
+GAME_RPG = 0x40      # RPG controls: no jumping, no lives or game over
 SAVE_CALL = re.compile(r"\b(save_game|load_game|has_save|save_slot|slot_used|peek_save)\s*\(")
 SPU_RAM = 0x7f000 - 0x1010   # bytes available for samples
 ONE = 4096
@@ -1032,7 +1033,8 @@ def game_flags(project):
             (GAME_SAVES if uses_card(project) else 0) |
             (GAME_CONTINUE if saves in ("continue", "auto") else 0) |
             (GAME_AUTOSAVE if saves == "auto" else 0) |
-            (GAME_NO_HUD if project.get("hideHud") else 0))
+            (GAME_NO_HUD if project.get("hideHud") or project.get("style") == "rpg" else 0) |
+            (GAME_RPG if project.get("style") == "rpg" else 0))
 
 
 def uses_card(project):

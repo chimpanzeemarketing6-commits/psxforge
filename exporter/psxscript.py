@@ -106,6 +106,8 @@ BUILTINS = {
     "save_slot":    (43, 1, (), (), "save_slot(n): use save slot n (0-2) for save_game(), load_game() and has_save(); returns the slot"),
     "slot_used":    (44, 1, (), (), "slot_used(n): does save slot n (0-2) hold a save"),
     "peek_save":    (45, 2, (), (), "peek_save(n, i): global i stored in save slot n, without loading it (0 if empty)"),
+    "freeze":       (46, 1, (), (), "freeze(on): freeze(1) stops the player and every other object so only this script's process() runs (menus, battles); freeze(0) lets the world run again"),
+    "frozen":       (47, 0, (), (), "frozen(): is the world frozen by freeze(1)"),
 }
 BUILTIN_DEFAULTS = {"message": {1: 180}}
 DRAW_TEXT_MAX = 40   # characters in one draw_text()
