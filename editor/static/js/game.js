@@ -80,7 +80,7 @@ export class Game {
     this.camAt = [0, 0, 0];
     this.pendingScene = -1;
     this.pauseSel = 0;
-    this.hud = { texts: [], box: null, fade: 0 };
+    this.hud = { texts: [], wins: [], box: null, fade: 0 };
     this.readSave();
     if (skipTitle) {
       this.load(startScene);
@@ -749,21 +749,23 @@ export class Game {
   }
 
   // ---- HUD (text positions in PS1 pixels, 8x8 font)
-  text(x, y, s) { this.hud.texts.push({ x, y, s: String(s).toUpperCase() }); }
+  text(x, y, s) { if (this.hud.texts.length < 40) this.hud.texts.push({ x, y, s: String(s).toUpperCase().slice(0, 159) }); }   // engine.c MAX_TEXT, hud_buf
   textC(y, s) { this.text(idiv(SCREEN_W - s.length * 8, 2), y, s); }
 
   drawHud() {
     const sc = this.scene;
-    this.text(8, 12, sc.name);
-    this.text(8, 20, `LIVES ${this.lives}  SCORE ${this.score}`);
-    let line = "";
-    if (this.toCollect) line += `GEMS ${this.collected}/${this.toCollect}  `;
-    line += `COINS ${this.coins}`;
-    if (this.keys) {
-      line += "  KEYS ";
-      for (let k = 0; k < 8; k++) if (this.keys & (1 << k)) line += String(k + 1);
+    if (!this.project.hideHud) {
+      this.text(8, 12, sc.name);
+      this.text(8, 20, `LIVES ${this.lives}  SCORE ${this.score}`);
+      let line = "";
+      if (this.toCollect) line += `GEMS ${this.collected}/${this.toCollect}  `;
+      line += `COINS ${this.coins}`;
+      if (this.keys) {
+        line += "  KEYS ";
+        for (let k = 0; k < 8; k++) if (this.keys & (1 << k)) line += String(k + 1);
+      }
+      this.text(8, 28, line);
     }
-    this.text(8, 28, line);
     if (sc.time_limit) this.text(SCREEN_W - 80, 12, `TIME ${String(idiv(this.timeLeft + 59, 60)).padStart(3)}`);
     if (this.project.perfMeter) {
       // CPU time isn't known here; show the estimated cost of the scripts
@@ -781,7 +783,7 @@ export class Game {
     this.vmOpsLast = this.vmOps; this.vmOps = 0;
     if (this.audio && this.audio.tick) this.audio.tick();   // songs step per frame (engine: music_update)
     this.frame++; this.timer++;
-    this.hud = { texts: [], box: null, fade: 0 };
+    this.hud = { texts: [], wins: [], box: null, fade: 0 };
     const pressed = k => inp[k] && !this.prev[k];
     this.padPrev = this.padNow;
     this.padNow = 0;

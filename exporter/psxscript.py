@@ -100,8 +100,12 @@ BUILTINS = {
     "player2":      (37, 0, (), (), "player2(): the second player (a 'player2' object on controller 2), or null"),
     "btn2":         (38, 1, (), (), "btn2(CROSS): is the button held on controller 2"),
     "pressed2":     (39, 1, (), (), "pressed2(CROSS): was it pressed on controller 2 this frame"),
+    "draw_text":    (40, 3, (2,), (), 'draw_text(x, y, "TEXT"): text on screen this frame (8x8 letters, screen 320x240)'),
+    "draw_num":     (41, 3, (), (), "draw_num(x, y, n): a number on screen this frame"),
+    "draw_box":     (42, 4, (), (), "draw_box(x, y, w, h): a menu window on screen this frame (text goes on top)"),
 }
 BUILTIN_DEFAULTS = {"message": {1: 180}}
+DRAW_TEXT_MAX = 40   # characters in one draw_text()
 
 CONSTANTS = {"ONE": 4096, "true": 1, "false": 0, "null": -1,
              "SELECT": 1 << 0, "START": 1 << 3, "UP": 1 << 4, "RIGHT": 1 << 5, "DOWN": 1 << 6,
@@ -939,6 +943,8 @@ class Compiler:
                 text = a[3]
                 if name == "message":
                     text = wrap_text(text)
+                elif name == "draw_text":
+                    text = text.upper()[:DRAW_TEXT_MAX]
                 elif name == "say":
                     text = wrap_pages(text) if i else text.upper().strip()[:DIALOGUE_NAME]
                 elif name == "ask":

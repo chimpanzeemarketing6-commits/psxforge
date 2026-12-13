@@ -141,13 +141,24 @@ func _on_enter(other):       # the player touched this object
 
 **Properties** (editor axes, Y up, angles in degrees): `x y z rx ry rz active visible vel_y`, plus read-only `grounded start_x start_y start_z`. **Game values:** `score coins lives keys gems time_left`, plus read-only `frame scene`.
 
-**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)`, `spawn("Name", x, y, z)`, `save_game()`, `load_game()`, `has_save()`, `get_global(i)`, `set_global(i, v)`, `play_anim(obj)`, `stop_anim(obj)`, `anim_playing(obj)`, `say("NAME", "text")`, `ask("question", "YES|NO")`, `talking()`, `player2()`, `btn2(CROSS)`, `pressed2(CROSS)` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
+**Functions:** `sin cos` (degrees → −4096…4096, the constant `ONE`), `abs min max clamp rand sqrt atan2 dist`, `btn(CROSS)` (held) and `pressed(CROSS)` (just pressed), `play_sound("name")`, `music("name")`, `message("text", frames)`, `destroy(obj)`, `enable(obj)`, `hurt()`, `clear_stage()`, `goto_scene(n)`, `find("name")`, `touching(a, b)`, `move_toward(obj, speed)`, `look_at(obj)`, `set_checkpoint(x, y, z)`, `spawn("Name", x, y, z)`, `save_game()`, `load_game()`, `has_save()`, `get_global(i)`, `set_global(i, v)`, `play_anim(obj)`, `stop_anim(obj)`, `anim_playing(obj)`, `say("NAME", "text")`, `ask("question", "YES|NO")`, `talking()`, `player2()`, `btn2(CROSS)`, `pressed2(CROSS)`, `draw_text(x, y, "TEXT")`, `draw_num(x, y, n)`, `draw_box(x, y, w, h)` and `print(...)`. The pad constants are `CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 START SELECT UP DOWN LEFT RIGHT`.
 
 **Limits:** each callback may run 20,000 instructions per frame, with 16 nested calls, 128 object variables and 64 locals per script, and 4,096 script variables per scene. The compiler is `exporter/psxscript.py`; run `python3 exporter/psxscript.py file.psx` to compile one from the command line.
 
 **Spawning at runtime:** the PS1 has no memory to spare for creating objects on the fly, so PSXForge uses **spawn pools**. Give an object (a bullet, a particle, an enemy) a **Spawn pool** size N in the Inspector. The game then holds N hidden copies of it. `spawn("Bullet", x, y, z)` wakes the first free copy at that spot, resets it, runs its `_ready()` and returns it, or returns `null` when all N are in use. `destroy(obj)` puts a copy back in the pool. A pool can hold up to 64 copies, and the copies count towards the 256-object limit. The player can't be pooled. The **turret** script in scripting_demo shows this.
 
 **Performance:** tick **Perf meter** in the Game settings to draw `CPU nn% GPU nn%` and `SCRIPT nnnn OPS` in a corner of the screen, on the PS1 and in Play mode. On hardware, CPU is the share of the frame spent in game logic and drawing setup, measured with root counter 1, and GPU is the time spent waiting for drawing to finish. While Play mode runs, the status bar estimates the scripts' share of the PS1's CPU time. Measured on the real runtime compiled for the R3000, one script instruction costs about 60 MIPS instructions with dispatch, so 1,000 ops per frame take about 2% of the CPU at 60 fps. The scripting_demo scripts use about 1%.
+
+**On-screen text and menus:** `draw_box(x, y, w, h)` draws a blue menu window, `draw_text(x, y, "TEXT")` draws text and `draw_num(x, y, n)` draws a number. Positions are screen pixels (320×240), and letters are 8×8, so text 10 letters long is 80 pixels wide. Text always goes on top of windows, and later windows go on top of earlier ones. They last one frame, so call them from `_process()` every frame you want them shown. This is how status panels, shops and menus are made. A frame holds up to 40 texts and 8 windows. Tick **Hide lives/score** in the Game settings to remove the platformer's lives, score and coins lines.
+
+```
+func _process():
+    draw_box(8, 8, 128, 34)
+    draw_text(16, 16, "HP")
+    draw_num(48, 16, hp)
+    draw_text(16, 26, "GOLD")
+    draw_num(56, 26, coins)
+```
 
 **Dialogue and choices:** `say("GUIDE", "Hello!")` opens a dialogue box with the speaker's name. The game waits while it's open: the text types out, ✕ shows it all and then the next page. A blank line in the text (`"Hi.\n\nBye."`) starts a new page, and long text runs on to more pages. Several `say()` calls in a row queue up. `ask("OPEN THE GATE?", "YES|NO")` shows a menu of 2 to 4 options; when the player picks one, the same object's `_on_choice(i)` runs with 0 for the first option, and it can `say()` or `ask()` again for branching conversations. `talking()` is true while a box is open. Objects without scripts can do the same with a trigger's **Dialogue** action (speaker plus text).
 

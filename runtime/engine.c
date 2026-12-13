@@ -146,8 +146,11 @@ static uint32_t snd_addr[MAX_SOUNDS];
 static int      next_voice, music_playing = -2;
 
 /* HUD text queued during the frame, drawn on top at the end */
-#define MAX_TEXT 12
+#define MAX_TEXT 40
 static char hud_buf[MAX_TEXT][160];
+#define MAX_WIN 8           /* draw_box() windows per frame */
+static int16_t win_r[MAX_WIN][4];
+static int win_n;
 static int  hud_x[MAX_TEXT], hud_y[MAX_TEXT], hud_n;
 static int  hud_box_y0, hud_box_y1;   /* dark box behind messages, 0 = none */
 
@@ -554,8 +557,27 @@ static void draw_overlay(void) {
 		sort_dark_tile(ot, 0, SCREEN_H, imin(fade, 255));
 		sort_tpage(ot, 2);
 	}
-	for (int i = 0; i < hud_n; i++)
+	uint8_t *end = db[db_active].pkt + PACKET_LEN;
+	for (int i = 0; i < hud_n; i++) {
+		if (nextpri + strlen(hud_buf[i]) * 24 + 64 > end) break;   /* out of packet space */
 		nextpri = FntSort(ot, nextpri, hud_x[i], hud_y[i], hud_buf[i]);
+	}
+	for (int i = win_n - 1; i >= 0; i--) {   /* menu windows: border on top of the fill */
+		if (nextpri + 6 * sizeof(TILE) > end) break;
+		int x = win_r[i][0], y = win_r[i][1], w = win_r[i][2], h = win_r[i][3];
+		const int16_t r[5][4] = { { x, y, w, 2 }, { x, y + h - 2, w, 2 }, { x, y, 2, h }, { x + w - 2, y, 2, h },
+		                          { x, y, w, h } };
+		for (int k = 0; k < 5; k++) {
+			TILE *t = (TILE *)nextpri;
+			setTile(t);
+			setXY0(t, r[k][0], r[k][1]);
+			setWH(t, r[k][2], r[k][3]);
+			if (k < 4) setRGB0(t, 210, 210, 230); else setRGB0(t, 20, 28, 96);
+			addPrim(ot, t);
+			nextpri += sizeof(TILE);
+		}
+	}
+	win_n = 0;
 	if (hud_box_y1 > hud_box_y0) {
 		sort_tpage(ot, 0);
 		sort_dark_tile(ot, hud_box_y0, hud_box_y1 - hud_box_y0, 140);
@@ -1608,11 +1630,20 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 	case 37: return p2_ent;
 	case 38: return (pad2_now & a[0]) != 0;
 	case 39: return (pad2_now & a[0]) && !(pad2_prev & a[0]);
+	case 40:
+		if (a[2] >= 0 && a[2] < s->nstrings) text(a[0], a[1], "%s", s->strings[a[2]]);
+		return 0;
+	case 41: text(a[0], a[1], "%d", (int)a[2]); return 0;
+	case 42:
+		if (win_n < MAX_WIN && a[2] > 0 && a[3] > 0) {
+			win_r[win_n][0] = a[0]; win_r[win_n][1] = a[1]; win_r[win_n][2] = a[2]; win_r[win_n][3] = a[3]; win_n++;
+		}
+		return 0;
 	}
 	return 0;
 }
 
-static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1 };
+static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4 };
 
 static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 	printf("script error: %s in '%s' (object %d, at %d)\n", why, s->name, ent, pc);
@@ -2095,18 +2126,20 @@ static void go_title(void) {
 }
 
 static void draw_hud(void) {
-	text(8, 12, "%s", scene->name);
-	text(8, 20, "LIVES %d  SCORE %d", lives, score);
-	char line[64];
-	int n = 0;
-	if (to_collect) n += sprintf(line + n, "GEMS %d/%d  ", collected, to_collect);
-	n += sprintf(line + n, "COINS %d", coins);
-	if (keys) {
-		n += sprintf(line + n, "  KEYS ");
-		for (int k = 0; k < 8; k++) if (keys & (1 << k)) line[n++] = '1' + k;
-		line[n] = 0;
+	if (!(pf_game.flags & GAME_NO_HUD)) {
+		text(8, 12, "%s", scene->name);
+		text(8, 20, "LIVES %d  SCORE %d", lives, score);
+		char line[64];
+		int n = 0;
+		if (to_collect) n += sprintf(line + n, "GEMS %d/%d  ", collected, to_collect);
+		n += sprintf(line + n, "COINS %d", coins);
+		if (keys) {
+			n += sprintf(line + n, "  KEYS ");
+			for (int k = 0; k < 8; k++) if (keys & (1 << k)) line[n++] = '1' + k;
+			line[n] = 0;
+		}
+		text(8, 28, "%s", line);
 	}
-	text(8, 28, "%s", line);
 	if (scene->time_limit) text(SCREEN_W - 80, 12, "TIME %3d", (time_left + 59) / 60);
 	if (pf_game.flags & GAME_PERF_METER) {
 		text(SCREEN_W - 112, 20, "CPU %3d%% GPU %3d%%", perf_cpu * 100 / frame_lines, perf_wait * 100 / frame_lines);

@@ -14,7 +14,7 @@ const OPS = ["NOP", "PUSH8", "PUSH16", "PUSH32", "POP", "DUP", "LDL", "STL", "LD
   "PRINTS", "PRINTI", "PRINTNL"];
 const O = Object.fromEntries(OPS.map((n, i) => [n, i]));
 const VM_STACK = 160, VM_FRAMES = 16, VM_BUDGET = 20000, FP = 8, COYOTE = 6;
-const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1];
+const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4];
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
 const idiv = (a, b) => Math.trunc(a / b);
 
@@ -251,6 +251,9 @@ function builtin(g, id, self, s, a) {
     case 37: return g.p2Ent;
     case 38: return (g.padNow2 & a[0]) !== 0 ? 1 : 0;
     case 39: return (g.padNow2 & a[0]) && !(g.padPrev2 & a[0]) ? 1 : 0;
+    case 40: if (a[2] >= 0 && a[2] < s.strings.length) g.text(a[0], a[1], s.strings[a[2]]); return 0;
+    case 41: g.text(a[0], a[1], String(a[2])); return 0;
+    case 42: if (g.hud.wins.length < 8 && a[2] > 0 && a[3] > 0) g.hud.wins.push([a[0], a[1], a[2], a[3]]); return 0;
   }
   return 0;
 }

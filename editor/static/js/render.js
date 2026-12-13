@@ -143,6 +143,10 @@ export class PS1Renderer {
     for (const t of this.tris) this.raster(t);
     if (hud) {
       if (hud.box) this.darken(hud.box[0], hud.box[1], 140);
+      for (const [x, y, w, h] of hud.wins || []) {   // draw_box(): fill, then a 2-pixel border
+        this.fillRect(x, y, w, h, [20, 28, 96]);
+        for (const r of [[x, y, w, 2], [x, y + h - 2, w, 2], [x, y, 2, h], [x + w - 2, y, 2, h]]) this.fillRect(...r, [210, 210, 230]);
+      }
       if (hud.fade > 0) this.darken(0, H, Math.min(255, hud.fade));
     }
     this.ctx.putImageData(this.img, 0, 0);
@@ -198,6 +202,11 @@ export class PS1Renderer {
     }
   }
 
+  fillRect(x, y, w, h, [r, g, b]) {
+    const c = 0xff000000 | ((b & 0xf8) << 16) | ((g & 0xf8) << 8) | (r & 0xf8);
+    for (let yy = Math.max(0, y); yy < Math.min(H, y + h); yy++)
+      this.px.fill(c, yy * W + Math.max(0, x), yy * W + Math.max(0, Math.min(W, x + w)));
+  }
   darken(y0, y1, amount) {
     const px = this.px;
     for (let o = Math.max(0, y0) * W; o < Math.min(H, y1) * W; o++) {

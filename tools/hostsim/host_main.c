@@ -38,7 +38,7 @@ DRAWENV *SetDefDrawEnv(DRAWENV *env, int x, int y, int w, int h) { (void)x; (voi
 DISPENV *SetDefDispEnv(DISPENV *env, int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; return env; }
 void SetDispMask(int mask) { (void)mask; }
 void FntLoad(int x, int y) { (void)x; (void)y; }
-static char hud_log[2048];
+static char hud_log[8192];
 void *FntSort(uint32_t *ot, void *pri, int x, int y, const char *text) {
 	(void)ot; (void)x; (void)y;
 	size_t n = strlen(hud_log);

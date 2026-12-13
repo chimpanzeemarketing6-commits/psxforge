@@ -45,6 +45,7 @@ GAME_DISC_DATA = 0x02
 GAME_SAVES = 0x04
 GAME_CONTINUE = 0x08
 GAME_AUTOSAVE = 0x10
+GAME_NO_HUD = 0x20
 SAVE_CALL = re.compile(r"\b(save_game|load_game|has_save)\s*\(")
 SPU_RAM = 0x7f000 - 0x1010   # bytes available for samples
 ONE = 4096
@@ -1030,7 +1031,8 @@ def game_flags(project):
             (GAME_DISC_DATA if project.get("discData") else 0) |
             (GAME_SAVES if uses_card(project) else 0) |
             (GAME_CONTINUE if saves in ("continue", "auto") else 0) |
-            (GAME_AUTOSAVE if saves == "auto" else 0))
+            (GAME_AUTOSAVE if saves == "auto" else 0) |
+            (GAME_NO_HUD if project.get("hideHud") else 0))
 
 
 def uses_card(project):
