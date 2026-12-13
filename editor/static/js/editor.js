@@ -2632,6 +2632,23 @@ function newScript(attach = null) {
   scheduleScriptCompile(0);
   openScript(name);
 }
+// Ready-made scripts in editor/static/kits/ (see README: Battles and random encounters)
+async function kitScript(kit) {
+  let src;
+  try {
+    const r = await fetch(`kits/${kit}.psx`);
+    if (!r.ok) throw new Error(r.status);
+    src = await r.text();
+  } catch (e) { return toast(`Couldn't load the ${kit} kit script.`); }
+  let name = kit, n = 2;
+  while (scriptByName(name)) name = `${kit}_${n++}`;
+  name = cleanScriptName(prompt("Name of the new script:", name));
+  if (!name) return;
+  if (scriptByName(name)) return alert(`There is already a script called "${name}".`);
+  mutate(() => { (S.project.scripts ||= []).push({ name, source: src }); });
+  scheduleScriptCompile(0);
+  openScript(name);
+}
 function renameScript(old) {
   const name = cleanScriptName(prompt("Rename script:", old));
   if (!name || name === old) return;
@@ -2955,6 +2972,7 @@ function wire() {
   snapSel.onchange = () => localStorage.setItem("psxforge.snap", snapSel.value);
   $("#btnCloseLog").onclick = () => { $("#logPanel").hidden = true; layoutViewport(); };
   $("#btnNewScript").onclick = () => newScript();
+  $("#kitScript").onchange = ev => { const k = ev.target.value; ev.target.value = ""; if (k) kitScript(k); };
   $("#btnScriptRef").onclick = showScriptReference;
   $("#btnScriptRename").onclick = () => S.centerTab !== null && renameScript(S.centerTab);
   $("#btnScriptRefToggle").onclick = () => { const a = $("#apiPanel"); a.hidden = !a.hidden; localStorage.setItem("psxforge.api", a.hidden ? "0" : "1"); };

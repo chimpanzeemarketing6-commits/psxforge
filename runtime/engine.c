@@ -148,8 +148,9 @@ static int      next_voice, music_playing = -2;
 /* HUD text queued during the frame, drawn on top at the end */
 #define MAX_TEXT 40
 static char hud_buf[MAX_TEXT][160];
-#define MAX_WIN 8           /* draw_box() windows per frame */
+#define MAX_WIN 32          /* draw_box() windows and draw_rect() boxes per frame */
 static int16_t win_r[MAX_WIN][4];
+static int32_t win_c[MAX_WIN];      /* draw_rect() colour 0xRRGGBB, or -1 for a draw_box() window */
 static int win_n;
 static int  hud_x[MAX_TEXT], hud_y[MAX_TEXT], hud_n;
 static int  hud_box_y0, hud_box_y1;   /* dark box behind messages, 0 = none */
@@ -163,7 +164,9 @@ static int32_t  script_vars[MAX_SCRIPT_VARS];
 static uint32_t rng_state = 12345;
 static int32_t script_call(int ent, int cb, int32_t arg);
 static uint8_t scripts_off;
-static int frozen_by = -1;     /* freeze(true): only this object's _process runs */
+static int frozen_by = -1;
+static int ret_scene = -1, ret_place;        /* call_scene() / return_scene() */
+static int32_t ret_x, ret_y, ret_z, ret_face;     /* freeze(true): only this object's _process runs */
 
 /* ---- Small helpers ------------------------------------------------------ */
 
@@ -566,6 +569,16 @@ static void draw_overlay(void) {
 	for (int i = win_n - 1; i >= 0; i--) {   /* menu windows: border on top of the fill */
 		if (nextpri + 6 * sizeof(TILE) > end) break;
 		int x = win_r[i][0], y = win_r[i][1], w = win_r[i][2], h = win_r[i][3];
+		if (win_c[i] >= 0) {                  /* draw_rect(): one plain box */
+			TILE *t = (TILE *)nextpri;
+			setTile(t);
+			setXY0(t, x, y);
+			setWH(t, w, h);
+			setRGB0(t, (win_c[i] >> 16) & 255, (win_c[i] >> 8) & 255, win_c[i] & 255);
+			addPrim(ot, t);
+			nextpri += sizeof(TILE);
+			continue;
+		}
 		const int16_t r[5][4] = { { x, y, w, 2 }, { x, y + h - 2, w, 2 }, { x, y, 2, h }, { x + w - 2, y, 2, h },
 		                          { x, y, w, h } };
 		for (int k = 0; k < 5; k++) {
@@ -1177,7 +1190,16 @@ static void scene_load(int idx) {
 		pvx = pvy = pvz = 0;
 		pface = d->ry;
 		cam_yaw = scene->cam_mode >= CAM_SIDE ? scene->cam_yaw : d->ry;
+		if (ret_place) {                      /* back from call_scene(): where the player left */
+			spawn_x = ret_x; spawn_y = ret_y; spawn_z = ret_z;
+			px = ret_x << FP; py = ret_y << FP; pz = ret_z << FP;
+			ents[player].x = ret_x; ents[player].y = ret_y; ents[player].z = ret_z;
+			pface = ret_face;
+			if (scene->cam_mode < CAM_SIDE) cam_yaw = ret_face;
+			if (p2_ent >= 0) p2_place(ret_x + 48, ret_y, ret_z);
+		}
 	}
+	ret_place = 0;
 	grounded = 0; ground_ent = -1; air_time = 0; jump_buf = 0; jump_cut = 0;
 	time_left = scene->time_limit * 60;
 	fade = 255;
@@ -1634,7 +1656,7 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 	case 27:
 		if (!slot_used(cur_slot)) return 0;
 		apply_save();
-		pending_scene = slot_rec(cur_slot)[1];
+		pending_scene = slot_rec(cur_slot)[1]; ret_scene = -1;
 		return 1;
 	case 28: return slot_used(cur_slot);
 	case 29: return (uint32_t)a[0] < SAVE_GLOBALS ? globals[a[0]] : 0;
@@ -1664,14 +1686,30 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 	case 47: return frozen_by >= 0;
 	case 42:
 		if (win_n < MAX_WIN && a[2] > 0 && a[3] > 0) {
-			win_r[win_n][0] = a[0]; win_r[win_n][1] = a[1]; win_r[win_n][2] = a[2]; win_r[win_n][3] = a[3]; win_n++;
+			win_r[win_n][0] = a[0]; win_r[win_n][1] = a[1]; win_r[win_n][2] = a[2]; win_r[win_n][3] = a[3];
+			win_c[win_n++] = -1;
 		}
 		return 0;
+	case 48:
+		if (win_n < MAX_WIN && a[2] > 0 && a[3] > 0) {
+			win_r[win_n][0] = a[0]; win_r[win_n][1] = a[1]; win_r[win_n][2] = a[2]; win_r[win_n][3] = a[3];
+			win_c[win_n++] = a[4] & 0xffffff;
+		}
+		return 0;
+	case 49:                                  /* call_scene(n): go, remembering where the player is */
+		ret_scene = scene_idx;
+		ret_x = px >> FP; ret_y = py >> FP; ret_z = pz >> FP; ret_face = pface;
+		pending_scene = a[0];
+		return 1;
+	case 50:                                  /* return_scene(): back to that spot */
+		if (ret_scene < 0) return 0;
+		pending_scene = ret_scene; ret_scene = -1; ret_place = 1;
+		return 1;
 	}
 	return 0;
 }
 
-static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4, 1, 1, 2, 1, 0 };
+static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4, 1, 1, 2, 1, 0, 5, 1, 0 };
 
 static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 	printf("script error: %s in '%s' (object %d, at %d)\n", why, s->name, ent, pc);
@@ -2139,7 +2177,7 @@ static void start_game(void) {
 	lives = pf_game.lives ? pf_game.lives : 3;
 	coins = score = 0;
 	memset(globals, 0, sizeof globals);
-	scripts_off = 0;
+	scripts_off = 0; ret_scene = -1;
 	scene_load(0);
 	snap_camera();
 	state = ST_PLAY;
@@ -2147,7 +2185,7 @@ static void start_game(void) {
 
 static void continue_game(void) {
 	apply_save();
-	scripts_off = 0;
+	scripts_off = 0; ret_scene = -1;
 	scene_load(slot_rec(cur_slot)[1]);
 	snap_camera();
 	state = ST_PLAY;

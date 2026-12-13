@@ -143,7 +143,8 @@ export class PS1Renderer {
     for (const t of this.tris) this.raster(t);
     if (hud) {
       if (hud.box) this.darken(hud.box[0], hud.box[1], 140);
-      for (const [x, y, w, h] of hud.wins || []) {   // draw_box(): fill, then a 2-pixel border
+      for (const [x, y, w, h, c] of hud.wins || []) {   // draw_box(): fill, then a 2-pixel border
+        if (c >= 0) { this.fillRect(x, y, w, h, [(c >> 16) & 255, (c >> 8) & 255, c & 255]); continue; }   // draw_rect()
         this.fillRect(x, y, w, h, [20, 28, 96]);
         for (const r of [[x, y, w, 2], [x, y + h - 2, w, 2], [x, y, 2, h], [x + w - 2, y, 2, h]]) this.fillRect(...r, [210, 210, 230]);
       }

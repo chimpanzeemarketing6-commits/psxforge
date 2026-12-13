@@ -53,6 +53,7 @@ export class Game {
     this.project = project;
     this.rpg = project.style === "rpg";   // RPG controls: no jumping, no lives or game over
     this.frozenBy = -1;
+    this.ret = null; this.retPlace = null;   // call_scene() / return_scene()
     this.scenes = scenes;           // compiled scenes
     this.audio = opts.audio || null;
     this.sfxMap = opts.sfx || [];
@@ -124,7 +125,17 @@ export class Game {
       this.pvx = this.pvy = this.pvz = 0;
       this.pface = d.ry;
       this.camYaw = sc.cam_mode >= 2 ? sc.cam_yaw : d.ry;
+      const rp = this.retPlace;
+      if (rp) {   // back from call_scene(): where the player left
+        this.spawn = [rp.x, rp.y, rp.z];
+        this.px = rp.x << FP; this.py = rp.y << FP; this.pz = rp.z << FP;
+        const e = this.ents[this.player]; e.x = rp.x; e.y = rp.y; e.z = rp.z;
+        this.pface = rp.face;
+        if (sc.cam_mode < 2) this.camYaw = rp.face;
+        if (this.p2Ent >= 0) this.p2Place(rp.x + 48, rp.y, rp.z);
+      }
     }
+    this.retPlace = null;
     this.grounded = false; this.groundEnt = -1; this.airTime = 0; this.jumpBuf = 0; this.jumpCut = false;
     this.timeLeft = sc.time_limit * 60;
     this.fade = 255;
@@ -742,14 +753,14 @@ export class Game {
     this.lives = this.project.lives || 3;
     this.coins = this.score = 0;
     this.globals.fill(0);
-    this.scriptsOff = false;
+    this.scriptsOff = false; this.ret = null;
     this.load(0); this.snapCamera();
     this.state = ST.PLAY;
   }
 
   continueGame() {
     this.applySave();
-    this.scriptsOff = false;
+    this.scriptsOff = false; this.ret = null;
     this.load(this.slotRec(this.curSlot)[1]); this.snapCamera();
     this.state = ST.PLAY;
   }

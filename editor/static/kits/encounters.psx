@@ -1,0 +1,60 @@
+# Random encounters. Put this on a hidden object in a field scene.
+# Every `step` units the player walks there is a 1 in `rate` chance of a
+# battle: it picks an enemy group and calls the battle scene, which sends
+# the player back here with return_scene() when the battle ends.
+#
+# Party globals (shared with the battle script):
+#   member m (0-2) uses globals m*8 ... m*8+7:
+#     +0 HP  +1 MAX HP  +2 MP  +3 MAX MP  +4 ATTACK  +5 DEFENCE  +6 LEVEL  +7 XP
+#   24 gold  25 potions  26 party size  27 enemy group  28 party set up
+export var battle = 1        # scene number of the battle scene
+export var rate = 8          # 1 in `rate` chance per step
+export var step = 96         # units walked per step
+export var first_group = 0   # enemy groups this area can have:
+export var groups = 2        #   first_group ... first_group + groups - 1
+export var grace = 4         # steps without battles after arriving
+
+var lastx = 0
+var lastz = 0
+var walked = 0
+var safe = 0
+
+func setup_party():
+    if get_global(28):
+        return
+    for m in range(3):
+        set_global(m * 8, 60)
+        set_global(m * 8 + 1, 60)
+        set_global(m * 8 + 2, 12)
+        set_global(m * 8 + 3, 12)
+        set_global(m * 8 + 4, 9 + m)
+        set_global(m * 8 + 5, 3)
+        set_global(m * 8 + 6, 1)
+        set_global(m * 8 + 7, 0)
+    set_global(24, 20)
+    set_global(25, 3)
+    set_global(26, 3)
+    set_global(28, 1)
+
+func _ready():
+    setup_party()
+    lastx = player.x
+    lastz = player.z
+    safe = grace
+
+func _process():
+    var d = abs(player.x - lastx) + abs(player.z - lastz)
+    lastx = player.x
+    lastz = player.z
+    if d > 64 or talking() or frozen():
+        return
+    walked += d
+    if walked < step:
+        return
+    walked -= step
+    if safe > 0:
+        safe -= 1
+        return
+    if rand(rate) == 0:
+        set_global(27, first_group + rand(groups))
+        call_scene(battle)

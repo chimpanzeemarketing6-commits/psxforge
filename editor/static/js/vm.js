@@ -14,7 +14,7 @@ const OPS = ["NOP", "PUSH8", "PUSH16", "PUSH32", "POP", "DUP", "LDL", "STL", "LD
   "PRINTS", "PRINTI", "PRINTNL", "LDVI", "STVI"];
 const O = Object.fromEntries(OPS.map((n, i) => [n, i]));
 const VM_STACK = 160, VM_FRAMES = 16, VM_BUDGET = 20000, FP = 8, COYOTE = 6;
-const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4, 1, 1, 2, 1, 0];
+const BUILTIN_NARGS = [1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4, 1, 1, 2, 1, 0, 5, 1, 0];
 const iabs = Math.abs, imin = Math.min, imax = Math.max;
 const idiv = (a, b) => Math.trunc(a / b);
 
@@ -232,7 +232,7 @@ function builtin(g, id, self, s, a) {
     case 27:
       if (!g.slotUsed(g.curSlot)) return 0;
       g.applySave();
-      g.pendingScene = g.slotRec(g.curSlot)[1];
+      g.pendingScene = g.slotRec(g.curSlot)[1]; g.ret = null;
       return 1;
     case 28: return g.slotUsed(g.curSlot) ? 1 : 0;
     case 29: return a[0] >>> 0 < SAVE_GLOBALS ? g.globals[a[0]] : 0;
@@ -258,7 +258,16 @@ function builtin(g, id, self, s, a) {
     case 45: return g.slotUsed(a[0]) && (a[1] >>> 0) < SAVE_GLOBALS ? g.slotRec(a[0])[6 + a[1]] : 0;
     case 46: g.frozenBy = a[0] ? self : -1; return 0;
     case 47: return g.frozenBy >= 0 ? 1 : 0;
-    case 42: if (g.hud.wins.length < 8 && a[2] > 0 && a[3] > 0) g.hud.wins.push([a[0], a[1], a[2], a[3]]); return 0;
+    case 42: if (g.hud.wins.length < 32 && a[2] > 0 && a[3] > 0) g.hud.wins.push([a[0], a[1], a[2], a[3], -1]); return 0;
+    case 48: if (g.hud.wins.length < 32 && a[2] > 0 && a[3] > 0) g.hud.wins.push([a[0], a[1], a[2], a[3], a[4] & 0xffffff]); return 0;
+    case 49:   // call_scene(n): go, remembering where the player is
+      g.ret = { scene: g.sceneIdx, x: g.px >> FP, y: g.py >> FP, z: g.pz >> FP, face: g.pface };
+      g.pendingScene = a[0];
+      return 1;
+    case 50:   // return_scene(): back to that spot
+      if (!g.ret) return 0;
+      g.pendingScene = g.ret.scene; g.retPlace = g.ret; g.ret = null;
+      return 1;
   }
   return 0;
 }

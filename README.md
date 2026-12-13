@@ -151,7 +151,7 @@ func _on_enter(other):       # the player touched this object
 
 **Performance:** tick **Perf meter** in the Game settings to draw `CPU nn% GPU nn%` and `SCRIPT nnnn OPS` in a corner of the screen, on the PS1 and in Play mode. On hardware, CPU is the share of the frame spent in game logic and drawing setup, measured with root counter 1, and GPU is the time spent waiting for drawing to finish. While Play mode runs, the status bar estimates the scripts' share of the PS1's CPU time. Measured on the real runtime compiled for the R3000, one script instruction costs about 60 MIPS instructions with dispatch, so 1,000 ops per frame take about 2% of the CPU at 60 fps. The scripting_demo scripts use about 1%.
 
-**On-screen text and menus:** `draw_box(x, y, w, h)` draws a blue menu window, `draw_text(x, y, "TEXT")` draws text and `draw_num(x, y, n)` draws a number. Positions are screen pixels (320×240), and letters are 8×8, so text 10 letters long is 80 pixels wide. Text always goes on top of windows, and later windows go on top of earlier ones. They last one frame, so call them from `_process()` every frame you want them shown. This is how status panels, shops and menus are made. A frame holds up to 40 texts and 8 windows. Tick **Hide lives/score** in the Game settings to remove the platformer's lives, score and coins lines.
+**On-screen text and menus:** `draw_box(x, y, w, h)` draws a blue menu window, `draw_text(x, y, "TEXT")` draws text and `draw_num(x, y, n)` draws a number. Positions are screen pixels (320×240), and letters are 8×8, so text 10 letters long is 80 pixels wide. Text always goes on top of windows, and later windows go on top of earlier ones. They last one frame, so call them from `_process()` every frame you want them shown. This is how status panels, shops and menus are made. A frame holds up to 40 texts and 32 windows and boxes. Tick **Hide lives/score** in the Game settings to remove the platformer's lives, score and coins lines.
 
 ```
 func _process():
@@ -236,6 +236,17 @@ func _process():
         draw_text(56, 52, "ITEMS")
         draw_text(56, 68, "SAVE")
 ```
+
+## Battles and random encounters
+
+**Going to a scene and back:** `call_scene(n)` goes to scene `n` like `goto_scene(n)`, but remembers the scene it left and where the player stood. `return_scene()` goes back there and puts the player (and their checkpoint) on that spot, facing the same way, so a battle, a shop or a house interior drops you back where you came from. The scene you return to starts over like any scene does: keep chests opened, bosses beaten and other story flags in globals. **Colours:** `draw_rect(x, y, w, h, 0x30d040)` draws a plain coloured box, for HP bars, gauges and flashes.
+
+**The RPG kit:** in the Scripts tab, **+ Script from a kit…** adds ready-made scripts that you can read and change:
+
+- **RPG: random encounters** goes on a hidden object in a field scene. Every `step` units walked there's a 1 in `rate` chance of a battle with one of the area's enemy groups (`first_group`, `groups`). Set these per object in the Inspector, so each area can have its own enemies. After a battle there are a few steps (`grace`) without one.
+- **RPG: turn-based battle** goes on a hidden object in a battle scene with a fixed camera, objects `Hero0` to `Hero2` for the party, and a spawn-pool object for each enemy kind (`Foe0`, `Foe1` …, pool size 3). Each hero picks **FIGHT**, **MAGIC** (FIRE on an enemy, HEAL on a friend), **ITEM** (a potion) or **RUN** with the D-pad and ✕, and ○ goes back. Then everyone acts in turn and the enemies hit back. Winning gives XP and gold, with level-ups; if the whole party falls, the game loads the last save, or starts over from the first scene when there is none. The enemy kinds, enemy groups and screen positions are arrays at the top of the script.
+
+Both scripts keep the party in globals, so it lasts between scenes and goes into saves: hero `m` (0–2) uses globals `m*8` to `m*8+7` for HP, max HP, MP, max MP, attack, defence, level and XP, then 24 is gold, 25 potions, 26 the party size, 27 the enemy group for the next battle, and 28 says the party is set up. Your own scripts (a shop, an inn) can read and change the same globals.
 
 ## Slopes and pushable boxes
 

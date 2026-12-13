@@ -1,0 +1,488 @@
+# Turn-based battle. Put this on a hidden object in the battle scene.
+# The scene needs:
+#   - objects "Hero0", "Hero1", "Hero2" for the party (front row)
+#   - one spawn-pool object per enemy kind, named "Foe0", "Foe1", ...
+#     (pool size 3), placed anywhere
+#   - a fixed camera
+# Party globals (shared with the encounters script):
+#   member m (0-2) uses globals m*8 ... m*8+7:
+#     +0 HP  +1 MAX HP  +2 MP  +3 MAX MP  +4 ATTACK  +5 DEFENCE  +6 LEVEL  +7 XP
+#   24 gold  25 potions  26 party size  27 enemy group  28 party set up
+
+# Enemy kinds: HP, attack, defence, XP and gold they give.
+var k_hp[4] = [18, 12, 40, 90]
+var k_atk[4] = [8, 10, 14, 18]
+var k_def[4] = [2, 1, 5, 7]
+var k_xp[4] = [4, 5, 14, 40]
+var k_gold[4] = [3, 4, 10, 30]
+# Groups: three slots each, the enemy kind in each slot (-1 = empty).
+var groups[15] = [0, 0, -1, 1, 0, 1, 2, -1, -1, 1, 2, 1, 3, -1, -1]
+# Where the enemy slots stand, and the point just above each one's head
+# on screen. If you move the camera or the slots, move these to match
+# (the camera is fixed, so they don't change during a battle).
+var slot_x[3] = [-150, -270, -150]
+var slot_z[3] = [-180, 0, 180]
+var scr_x[3] = [123, 76, 96]
+var scr_y[3] = [66, 80, 105]
+# The same for the party ("Hero0" ... "Hero2").
+var hero_x[3] = [209, 232, 236]
+var hero_y[3] = [80, 94, 117]
+
+var foe[3]          # the object in each slot, or -1
+var kind[3]
+var fhp[3]
+var cmd[3]          # chosen action: 0 fight, 1 fire, 2 heal, 3 potion, 4 run
+var tgt[3]          # its target: a slot or a party member
+var phase = 0       # 0 intro, 1 choose, 2 act, 3 won, 4 lost, 5 ran
+var t = 0
+var member = 0      # who is choosing
+var menu = 0        # 0 commands, 1 magic, 2 item, 3 pick enemy, 4 pick ally
+var cur = 0
+var pending = 0     # the action being targeted
+var act = 0         # action being shown: 0-2 party, 3-5 enemies
+var actor = -1      # 0-2 party, 3-5 enemies; -1 none
+var verb = 0
+var amount = 0
+var hit = -1        # 0-2 enemy slot, 3-5 party member, flashing
+var lvl_up = 0
+var xp_got = 0
+var gold_got = 0
+var escaped = 0
+
+func g(m, k):
+    return get_global(m * 8 + k)
+
+func setg(m, k, v):
+    set_global(m * 8 + k, v)
+
+func setup_party():
+    if get_global(28):
+        return
+    for m in range(3):
+        setg(m, 0, 60)
+        setg(m, 1, 60)
+        setg(m, 2, 12)
+        setg(m, 3, 12)
+        setg(m, 4, 9 + m)
+        setg(m, 5, 3)
+        setg(m, 6, 1)
+        setg(m, 7, 0)
+    set_global(24, 20)
+    set_global(25, 3)
+    set_global(26, 3)
+    set_global(28, 1)
+
+func alive(m):
+    return m < get_global(26) and g(m, 0) > 0
+
+func foes_left():
+    var n = 0
+    for s in range(3):
+        if fhp[s] > 0:
+            n += 1
+    return n
+
+func party_left():
+    var n = 0
+    for m in range(3):
+        if alive(m):
+            n += 1
+    return n
+
+func next_member(m):
+    while m < 3 and not alive(m):
+        m += 1
+    return m
+
+func first_foe():
+    for s in range(3):
+        if fhp[s] > 0:
+            return s
+    return -1
+
+func make_foe(k, at, s):
+    if k == 0:
+        return spawn("Foe0", at, 0, slot_z[s])
+    if k == 1:
+        return spawn("Foe1", at, 0, slot_z[s])
+    if k == 2:
+        return spawn("Foe2", at, 0, slot_z[s])
+    return spawn("Foe3", at, 0, slot_z[s])
+
+func hero_name(m, cx, cy):
+    if m == 0:
+        draw_text(cx, cy, "RHEN")
+    elif m == 1:
+        draw_text(cx, cy, "MIRA")
+    else:
+        draw_text(cx, cy, "TOBIN")
+
+func foe_name(k, cx, cy):
+    if k == 0:
+        draw_text(cx, cy, "MOSSLING")
+    elif k == 1:
+        draw_text(cx, cy, "CAVE BAT")
+    elif k == 2:
+        draw_text(cx, cy, "STONE IMP")
+    else:
+        draw_text(cx, cy, "OLD GOLEM")
+
+func damage(atk, def):
+    var d = atk * 2 - def + rand(atk / 2 + 1)
+    return max(1, d)
+
+func _ready():
+    setup_party()
+    var grp = clamp(get_global(27), 0, len(groups) / 3 - 1)
+    for s in range(3):
+        kind[s] = groups[grp * 3 + s]
+        foe[s] = -1
+        fhp[s] = 0
+        if kind[s] >= 0:
+            foe[s] = make_foe(kind[s], slot_x[s], s)
+            fhp[s] = k_hp[kind[s]]
+    show_party()
+
+func show_party():
+    for m in range(3):
+        var h = find("Hero0")
+        if m == 1:
+            h = find("Hero1")
+        if m == 2:
+            h = find("Hero2")
+        if h >= 0:
+            h.visible = m < get_global(26)
+            if alive(m):
+                h.rz = 0
+            else:
+                h.rz = 90
+
+# ---- drawing ----------------------------------------------------------
+
+func draw_party():
+    draw_box(100, 168, 212, 66)
+    for m in range(get_global(26)):
+        var ry0 = 178 + m * 18
+        if phase == 1 and m == member:
+            draw_text(104, ry0, ">")
+        if menu == 4 and cur == m and (frame & 8):
+            draw_text(104, ry0, ">")
+        hero_name(m, 114, ry0)
+        draw_num(160, ry0, g(m, 0))
+        draw_text(186, ry0, "/")
+        draw_num(194, ry0, g(m, 1))
+        # HP bar: green, yellow when low, empty when down
+        var w = g(m, 0) * 46 / max(1, g(m, 1))
+        draw_rect(224, ry0 + 2, 48, 5, 0x202020)
+        if w > 0:
+            if g(m, 0) * 4 < g(m, 1):
+                draw_rect(225, ry0 + 3, w, 3, 0xe0c020)
+            else:
+                draw_rect(225, ry0 + 3, w, 3, 0x30d040)
+        draw_num(282, ry0, g(m, 2))
+
+func draw_menu():
+    if menu == 0 or menu >= 3:
+        draw_box(8, 168, 88, 66)
+        draw_text(28, 176, "FIGHT")
+        draw_text(28, 190, "MAGIC")
+        draw_text(28, 204, "ITEM")
+        draw_text(28, 218, "RUN")
+        if menu == 0:
+            draw_text(16, 176 + cur * 14, ">")
+    elif menu == 1:
+        draw_box(8, 168, 88, 66)
+        draw_text(28, 176, "FIRE")
+        draw_num(76, 176, 4)
+        draw_text(28, 190, "HEAL")
+        draw_num(76, 190, 3)
+        draw_text(16, 176 + cur * 14, ">")
+    elif menu == 2:
+        draw_box(8, 168, 88, 66)
+        draw_text(28, 176, "POTION")
+        draw_num(28, 190, get_global(25))
+        draw_text(16, 176, ">")
+    if menu == 3 and (frame & 8):
+        draw_text(scr_x[cur] - 4, scr_y[cur] - 10, "V")
+
+func draw_action():
+    if actor < 0:
+        return
+    draw_box(8, 8, 304, 28)
+    if actor < 3:
+        hero_name(actor, 20, 18)
+    else:
+        foe_name(kind[actor - 3], 20, 18)
+    var vx = 108
+    if verb == 0:
+        draw_text(vx, 18, "ATTACKS")
+    elif verb == 1:
+        draw_text(vx, 18, "CASTS FIRE")
+    elif verb == 2:
+        draw_text(vx, 18, "CASTS HEAL")
+    elif verb == 3:
+        draw_text(vx, 18, "USES A POTION")
+    elif verb == 4:
+        draw_text(vx, 18, "RUNS AWAY")
+    elif verb == 5:
+        draw_text(vx, 18, "CAN'T GET AWAY")
+    elif verb == 6:
+        draw_text(vx, 18, "HAS NO MP")
+    elif verb == 7:
+        draw_text(vx, 18, "HAS NO POTIONS")
+    if amount > 0 and t > 10:
+        var rise = min(t - 10, 8)
+        if hit >= 3:
+            draw_num(hero_x[hit - 3] - 8, hero_y[hit - 3] - 6 - rise, amount)
+        elif hit >= 0:
+            draw_num(scr_x[hit] - 8, scr_y[hit] - 6 - rise, amount)
+
+# ---- the battle ------------------------------------------------------
+
+func choose(c, target):
+    cmd[member] = c
+    tgt[member] = target
+    member = next_member(member + 1)
+    menu = 0
+    cur = 0
+    if member >= 3:
+        phase = 2
+        act = 0
+        t = 0
+        actor = -1
+
+func input():
+    var n = 4
+    if menu == 1:
+        n = 2
+    elif menu == 2:
+        n = 1
+    elif menu == 3:
+        n = 3
+    elif menu == 4:
+        n = get_global(26)
+    if menu == 3:
+        if pressed(RIGHT) or pressed(DOWN):
+            cur = (cur + 1) % 3
+            while fhp[cur] <= 0:
+                cur = (cur + 1) % 3
+        if pressed(LEFT) or pressed(UP):
+            cur = (cur + 2) % 3
+            while fhp[cur] <= 0:
+                cur = (cur + 2) % 3
+    else:
+        if pressed(DOWN):
+            cur = (cur + 1) % n
+        if pressed(UP):
+            cur = (cur + n - 1) % n
+    if pressed(CIRCLE):
+        if menu == 3 or menu == 4:
+            menu = pending / 10
+            cur = pending % 10
+        elif menu > 0:
+            cur = menu
+            menu = 0
+        else:
+            var m = member - 1
+            while m >= 0 and not alive(m):
+                m -= 1
+            if m >= 0:
+                member = m
+            cur = 0
+        return
+    if not pressed(CROSS):
+        return
+    if menu == 0:
+        if cur == 0:
+            pending = 0
+            menu = 3
+            cur = first_foe()
+        elif cur == 1:
+            menu = 1
+            cur = 0
+        elif cur == 2:
+            menu = 2
+            cur = 0
+        else:
+            choose(4, 0)
+    elif menu == 1:
+        pending = 10 + cur
+        if cur == 0:
+            menu = 3
+            cur = first_foe()
+        else:
+            menu = 4
+            cur = member
+    elif menu == 2:
+        pending = 20
+        menu = 4
+        cur = member
+    elif menu == 3:
+        if pending == 0:
+            choose(0, cur)
+        else:
+            choose(1, cur)
+    elif menu == 4:
+        if pending == 11:
+            choose(2, cur)
+        else:
+            choose(3, cur)
+
+func hit_foe(s, d):
+    if fhp[s] <= 0:
+        s = first_foe()
+    hit = s
+    amount = d
+    fhp[s] = max(0, fhp[s] - d)
+
+func start_action():
+    amount = 0
+    hit = -1
+    actor = act
+    if act < 3:
+        var m = act
+        if not alive(m):
+            return 0
+        var c = cmd[m]
+        verb = c
+        if c == 0:
+            var s = tgt[m]
+            if fhp[s] <= 0:
+                s = first_foe()
+            hit_foe(s, damage(g(m, 4), k_def[kind[s]]))
+        elif c == 1:
+            if g(m, 2) < 4:
+                verb = 6
+            else:
+                setg(m, 2, g(m, 2) - 4)
+                hit_foe(tgt[m], 16 + g(m, 6) * 4 + rand(8))
+        elif c == 2 or c == 3:
+            if c == 2 and g(m, 2) < 3:
+                verb = 6
+            elif c == 3 and get_global(25) <= 0:
+                verb = 7
+            else:
+                if c == 2:
+                    setg(m, 2, g(m, 2) - 3)
+                    amount = 24 + g(m, 6) * 4
+                else:
+                    set_global(25, get_global(25) - 1)
+                    amount = 40
+                var a = tgt[m]
+                if g(a, 0) <= 0:
+                    a = m      # can't heal the fallen; heal yourself
+                setg(a, 0, min(g(a, 1), g(a, 0) + amount))
+                hit = 3 + a
+        else:
+            if rand(3) > 0:
+                verb = 4
+                escaped = 1
+            else:
+                verb = 5
+        return 1
+    var s = act - 3
+    if fhp[s] <= 0:
+        return 0
+    verb = 0
+    var m = rand(3)
+    while not alive(m):
+        m = (m + 1) % 3
+    var d = damage(k_atk[kind[s]], g(m, 5))
+    setg(m, 0, max(0, g(m, 0) - d))
+    hit = 3 + m
+    amount = d
+    return 1
+
+func win():
+    xp_got = 0
+    gold_got = 0
+    for s in range(3):
+        if kind[s] >= 0:
+            xp_got += k_xp[kind[s]]
+            gold_got += k_gold[kind[s]]
+    set_global(24, get_global(24) + gold_got)
+    lvl_up = 0
+    for m in range(get_global(26)):
+        if alive(m):
+            setg(m, 7, g(m, 7) + xp_got)
+            while g(m, 7) >= g(m, 6) * g(m, 6) * 12:
+                setg(m, 6, g(m, 6) + 1)
+                setg(m, 1, g(m, 1) + 12)
+                setg(m, 3, g(m, 3) + 3)
+                setg(m, 4, g(m, 4) + 2)
+                setg(m, 5, g(m, 5) + 1)
+                lvl_up = 1
+
+func update_foes():
+    for s in range(3):
+        if foe[s] >= 0:
+            if fhp[s] <= 0 and (hit != s or t > 30):
+                destroy(foe[s])
+                foe[s] = -1
+            elif hit == s and t > 4 and t < 24:
+                foe[s].visible = (t & 2) == 0
+            else:
+                foe[s].visible = 1
+
+func _process():
+    t += 1
+    if phase == 0:
+        draw_box(8, 8, 304, 28)
+        draw_text(20, 18, "ENEMIES APPEAR!")
+        if t > 60:
+            phase = 1
+            member = next_member(0)
+            cur = 0
+            menu = 0
+    elif phase == 1:
+        input()
+        draw_menu()
+    elif phase == 2:
+        if t == 1:
+            while act < 6 and not start_action():
+                act += 1
+            if act >= 6:
+                phase = 1
+                member = next_member(0)
+                actor = -1
+                t = 0
+            show_party()
+        if t >= 50 and phase == 2:
+            act += 1
+            t = 0
+            actor = -1
+            if escaped:
+                phase = 5
+            elif foes_left() == 0:
+                phase = 3
+                win()
+            elif party_left() == 0:
+                phase = 4
+        draw_action()
+    elif phase == 3:
+        draw_box(8, 8, 304, 44)
+        draw_text(20, 18, "VICTORY!")
+        draw_text(20, 34, "XP")
+        draw_num(44, 34, xp_got)
+        draw_text(92, 34, "GOLD")
+        draw_num(132, 34, gold_got)
+        if lvl_up and (frame & 16):
+            draw_text(196, 34, "LEVEL UP!")
+        if t > 40 and pressed(CROSS):
+            return_scene()
+    elif phase == 4:
+        draw_box(8, 8, 304, 28)
+        draw_text(20, 18, "THE PARTY HAS FALLEN...")
+        if t == 150:
+            if has_save():
+                load_game()
+            else:
+                for m in range(3):
+                    setg(m, 0, g(m, 1))
+                    setg(m, 2, g(m, 3))
+                goto_scene(0)
+    elif phase == 5:
+        if t > 20:
+            return_scene()
+    update_foes()
+    draw_party()

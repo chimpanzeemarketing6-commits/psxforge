@@ -108,6 +108,9 @@ BUILTINS = {
     "peek_save":    (45, 2, (), (), "peek_save(n, i): global i stored in save slot n, without loading it (0 if empty)"),
     "freeze":       (46, 1, (), (), "freeze(on): freeze(1) stops the player and every other object so only this script's process() runs (menus, battles); freeze(0) lets the world run again"),
     "frozen":       (47, 0, (), (), "frozen(): is the world frozen by freeze(1)"),
+    "draw_rect":    (48, 5, (), (), "draw_rect(x, y, w, h, 0xRRGGBB): a plain coloured box on screen this frame (HP bars, flashes)"),
+    "call_scene":   (49, 1, (), (), "call_scene(n): go to scene n (a battle, a house) remembering where the player stands, for return_scene()"),
+    "return_scene": (50, 0, (), (), "return_scene(): go back to the scene call_scene() left, with the player where they were; false if there is none"),
 }
 BUILTIN_DEFAULTS = {"message": {1: 180}}
 DRAW_TEXT_MAX = 40   # characters in one draw_text()
