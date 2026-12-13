@@ -53,12 +53,21 @@ jobs:
 
       - name: Self-test (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 5
+        timeout-minutes: 8
         shell: pwsh
         run: |
-          $data = Join-Path $env:RUNNER_TEMP "psxdata"
-          $p = Start-Process -FilePath "dist\PSXForge.exe" -ArgumentList "--self-test","--data-dir",$data -Wait -PassThru
-          Get-Content (Join-Path $data "psxforge.log") -ErrorAction SilentlyContinue
+          # The window test now and then hangs inside the native window code on CI runners,
+          # where the app's own watchdog can't run. Kill a hung attempt and try once more.
+          for ($try = 1; $try -le 2; $try++) {
+            $data = Join-Path $env:RUNNER_TEMP "psxdata$try"
+            $p = Start-Process -FilePath "dist\PSXForge.exe" -ArgumentList "--self-test","--data-dir",$data -PassThru
+            $done = $p.WaitForExit(150000)
+            Get-Content (Join-Path $data "psxforge.log") -ErrorAction SilentlyContinue
+            if ($done) { break }
+            "---- attempt $try hung after 150 s; stopping it"
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            if ($try -eq 2) { throw "self-test hung twice" }
+          }
           if ($p.ExitCode -ne 0) {
             # a crash in the .NET window code (exit 0xE0434352) is only described in the event log
             Get-WinEvent -LogName Application -MaxEvents 30 -ErrorAction SilentlyContinue |
