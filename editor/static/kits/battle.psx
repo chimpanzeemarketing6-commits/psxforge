@@ -8,15 +8,20 @@
 #   member m (0-2) uses globals m*8 ... m*8+7:
 #     +0 HP  +1 MAX HP  +2 MP  +3 MAX MP  +4 ATTACK  +5 DEFENCE  +6 LEVEL  +7 XP
 #   24 gold  25 potions  26 party size  27 enemy group  28 party set up
+#   29 the group just beaten (-1 if not won), for story scripts
+# Sounds: uses the default sounds stomp, hurt, checkpoint, select and clear.
+export var boss_from = 5   # groups from this one on can't be run from
 
 # Enemy kinds: HP, attack, defence, XP and gold they give.
-var k_hp[4] = [18, 12, 40, 90]
-var k_atk[4] = [8, 10, 14, 18]
-var k_def[4] = [2, 1, 5, 7]
+var k_hp[4] = [18, 14, 40, 160]
+var k_atk[4] = [6, 8, 11, 15]
+var k_def[4] = [2, 1, 4, 6]
 var k_xp[4] = [4, 5, 14, 40]
-var k_gold[4] = [3, 4, 10, 30]
+var k_gold[4] = [5, 6, 12, 40]
 # Groups: three slots each, the enemy kind in each slot (-1 = empty).
-var groups[15] = [0, 0, -1, 1, 0, 1, 2, -1, -1, 1, 2, 1, 3, -1, -1]
+#   0: 2 mosslings   1: bat + mossling   2: bat, mossling, bat
+#   3: stone imp     4: bat, imp, bat    5: the old golem (a boss)
+var groups[18] = [0, 0, -1, 1, 0, -1, 1, 0, 1, 2, -1, -1, 1, 2, 1, 3, -1, -1]
 # Where the enemy slots stand, and the point just above each one's head
 # on screen. If you move the camera or the slots, move these to match
 # (the camera is fixed, so they don't change during a battle).
@@ -48,6 +53,7 @@ var lvl_up = 0
 var xp_got = 0
 var gold_got = 0
 var escaped = 0
+var group = 0
 
 func g(m, k):
     return get_global(m * 8 + k)
@@ -128,14 +134,14 @@ func foe_name(k, cx, cy):
         draw_text(cx, cy, "OLD GOLEM")
 
 func damage(atk, def):
-    var d = atk * 2 - def + rand(atk / 2 + 1)
-    return max(1, d)
+    return max(1, atk + rand(atk / 2 + 1) - def / 2)
 
 func _ready():
     setup_party()
-    var grp = clamp(get_global(27), 0, len(groups) / 3 - 1)
+    group = clamp(get_global(27), 0, len(groups) / 3 - 1)
+    set_global(29, -1)
     for s in range(3):
-        kind[s] = groups[grp * 3 + s]
+        kind[s] = groups[group * 3 + s]
         foe[s] = -1
         fhp[s] = 0
         if kind[s] >= 0:
@@ -292,6 +298,7 @@ func input():
         return
     if not pressed(CROSS):
         return
+    play_sound("select")
     if menu == 0:
         if cur == 0:
             pending = 0
@@ -331,6 +338,7 @@ func input():
 func hit_foe(s, d):
     if fhp[s] <= 0:
         s = first_foe()
+    play_sound("stomp")
     hit = s
     amount = d
     fhp[s] = max(0, fhp[s] - d)
@@ -372,9 +380,10 @@ func start_action():
                 if g(a, 0) <= 0:
                     a = m      # can't heal the fallen; heal yourself
                 setg(a, 0, min(g(a, 1), g(a, 0) + amount))
+                play_sound("checkpoint")
                 hit = 3 + a
         else:
-            if rand(3) > 0:
+            if group < boss_from and rand(3) > 0:
                 verb = 4
                 escaped = 1
             else:
@@ -389,6 +398,7 @@ func start_action():
         m = (m + 1) % 3
     var d = damage(k_atk[kind[s]], g(m, 5))
     setg(m, 0, max(0, g(m, 0) - d))
+    play_sound("hurt")
     hit = 3 + m
     amount = d
     return 1
@@ -401,6 +411,8 @@ func win():
             xp_got += k_xp[kind[s]]
             gold_got += k_gold[kind[s]]
     set_global(24, get_global(24) + gold_got)
+    set_global(29, group)
+    play_sound("clear")
     lvl_up = 0
     for m in range(get_global(26)):
         if alive(m):

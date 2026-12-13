@@ -63,7 +63,7 @@ export function validateProject(p) {
     const p2s = ents.map((e, i) => [e, i]).filter(([e]) => e.behavior === "player2");
     if (p2s.length && !players.length) add("warn", `"${s.name}": "${p2s[0][0].name}" is Player 2 but the scene has no Player — it won't appear.`, where(p2s[0][1]));
     if (p2s.length > 1) p2s.slice(1).forEach(([e, i]) => add("error", `"${s.name}": extra Player 2 "${e.name}" — only the first is used.`, where(i)));
-    if (!ents.some(e => e.behavior === "goal") && !allActs.some(a => a.type === "clear" || a.type === "scene")) add("warn", `"${s.name}": no goal, so the stage can never be cleared.`, { scene: si });
+    if (p.style !== "rpg" && !ents.some(e => e.behavior === "goal") && !allActs.some(a => a.type === "clear" || a.type === "scene")) add("warn", `"${s.name}": no goal, so the stage can never be cleared.`, { scene: si });
     const total = expandPools(ents).length;
     if (total > 256) add("error", `"${s.name}": ${total} entities${total > ents.length ? " counting spawn-pool copies" : ""} (max 256).`, { scene: si });
 

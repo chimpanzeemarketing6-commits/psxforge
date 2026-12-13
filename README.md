@@ -243,10 +243,21 @@ func _process():
 
 **The RPG kit:** in the Scripts tab, **+ Script from a kit…** adds ready-made scripts that you can read and change:
 
+- **RPG: party setup + status menu** goes on a hidden object in every scene the player walks around in. The first one to run sets up the party (`start_size` heroes, `start_gold`, `start_potions`), and △ opens a window with each hero's level, XP, HP and MP, the gold and the potions, pausing the world until △ or ○ closes it.
 - **RPG: random encounters** goes on a hidden object in a field scene. Every `step` units walked there's a 1 in `rate` chance of a battle with one of the area's enemy groups (`first_group`, `groups`). Set these per object in the Inspector, so each area can have its own enemies. After a battle there are a few steps (`grace`) without one.
-- **RPG: turn-based battle** goes on a hidden object in a battle scene with a fixed camera, objects `Hero0` to `Hero2` for the party, and a spawn-pool object for each enemy kind (`Foe0`, `Foe1` …, pool size 3). Each hero picks **FIGHT**, **MAGIC** (FIRE on an enemy, HEAL on a friend), **ITEM** (a potion) or **RUN** with the D-pad and ✕, and ○ goes back. Then everyone acts in turn and the enemies hit back. Winning gives XP and gold, with level-ups; if the whole party falls, the game loads the last save, or starts over from the first scene when there is none. The enemy kinds, enemy groups and screen positions are arrays at the top of the script.
+- **RPG: turn-based battle** goes on a hidden object in a battle scene with a fixed camera, objects `Hero0` to `Hero2` for the party, and a spawn-pool object for each enemy kind (`Foe0`, `Foe1` …, pool size 3). Each hero picks **FIGHT**, **MAGIC** (FIRE on an enemy, HEAL on a friend), **ITEM** (a potion) or **RUN** with the D-pad and ✕, and ○ goes back. Then everyone acts in turn and the enemies hit back. Winning gives XP and gold, with level-ups; if the whole party falls, the game loads the last save, or starts over from the first scene when there is none. The enemy kinds, enemy groups and screen positions are arrays at the top of the script. There are six groups to start with: 0 two Mosslings, 1 a Cave Bat and a Mossling, 2 bat, Mossling and bat, 3 a Stone Imp, 4 bat, imp and bat, and 5 the Old Golem. Groups from `boss_from` (5) on are boss fights you can't run from. It plays the default sounds `stomp`, `hurt`, `checkpoint`, `select` and `clear`; if your project has replaced the default sounds, change those lines.
 
-Both scripts keep the party in globals, so it lasts between scenes and goes into saves: hero `m` (0–2) uses globals `m*8` to `m*8+7` for HP, max HP, MP, max MP, attack, defence, level and XP, then 24 is gold, 25 potions, 26 the party size, 27 the enemy group for the next battle, and 28 says the party is set up. Your own scripts (a shop, an inn) can read and change the same globals.
+Both scripts keep the party in globals, so it lasts between scenes and goes into saves: hero `m` (0–2) uses globals `m*8` to `m*8+7` for HP, max HP, MP, max MP, attack, defence, level and XP, then 24 is gold, 25 potions, 26 the party size, 27 the enemy group for the next battle, 28 says the party is set up, and 29 is the group the last battle beat (−1 when you ran or lost). Your own scripts (a shop, an inn, a boss that must stay beaten) can read and change the same globals.
+
+### Example: The Lantern Road
+
+**New → Examples → rpg_lantern** is a small, complete RPG made with the kit, to play and to take apart. The lantern in Ash Hollow has gone dark: talk to the elder in Hollowbrook, recruit Mira by the well and Tobin at his camp in the Greenway, fight your way through random battles, and beat the Old Golem to light the lantern again. It has:
+
+- four scenes: the town of Hollowbrook, the Greenway field, the Ash Hollow cave and the battle scene;
+- the kit's party, encounters and battle scripts, with each area's enemy groups set in the Inspector;
+- `door` objects that move you between scenes and put you by the matching door on the other side (`to_scene`, `link`, and where to stand);
+- NPC scripts for the elder, the inn (10 gold to rest), the potion shop, the two heroes who join, a save crystal with three slots, the golem boss and the lantern, using story globals 30–34 and 40.
+
 
 ## Slopes and pushable boxes
 
@@ -365,6 +376,7 @@ editor/static/          the GUI (no build step, no dependencies)
   js/vm.js              PSXScript virtual machine and scene-tree update (port of the C runtime's)
   js/scripting.js       script editor widget, highlighting, compiler client
   default_sounds.json   the built-in sound effects
+  kits/                 ready-made RPG scripts (party, encounters, battle) for + Script from a kit…
 exporter/psxscript.py   PSXScript compiler (source → bytecode), also served to the editor
 exporter/export.py      project.json → scene_data.c (incl. SPU ADPCM-encoded sounds), CMakeLists.txt, iso.xml, system.cnf
 tools/hostsim/          runs engine.c on a PC for parity tests against Play mode
@@ -372,6 +384,7 @@ tools/emutest/          boots a built disc in PCSX-Redux and saves screenshots
 runtime/engine.c/.h     the PS1 engine: GTE transform, lighting and fog, GPU ordering tables, SPU audio, pad input,
                         physics, behaviours, trigger actions, script VM, scene tree, HUD, pause menu, game states
 projects/<name>/        saved projects (project.json, cdaudio/)
+                        demo, scripting_demo and rpg_lantern ship as examples
 library/, templates/    object library items and your project templates
 builds/<name>/          generated C projects and build output
 ```

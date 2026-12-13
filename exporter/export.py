@@ -799,7 +799,7 @@ def expand_pools(elist):
     return out
 
 
-def export_scene(s, idx, meshes, warnings, sounds=(), scenes=(), scripts=(), anims=()):
+def export_scene(s, idx, meshes, warnings, sounds=(), scenes=(), scripts=(), anims=(), rpg=False):
     ents = []
     behs = []
     elist = expand_pools(s.get("entities", []))
@@ -840,7 +840,7 @@ def export_scene(s, idx, meshes, warnings, sounds=(), scenes=(), scripts=(), ani
         raise ExportError(f"scene '{s.get('name')}' has no entities")
     if "player" not in behs:
         warnings.append(f"scene '{s.get('name')}' has no player entity; the camera will be fixed")
-    if "goal" not in behs and not any("clear" in str(e.get("actions")) for e in elist):
+    if not rpg and "goal" not in behs and not any("clear" in str(e.get("actions")) for e in elist):
         warnings.append(f"scene '{s.get('name')}' has no goal; the player can't finish it")
     if len(ents) > 256:
         raise ExportError(f"scene '{s.get('name')}' has more than 256 entities")
@@ -946,7 +946,8 @@ def generate_scene_data(project):
         for w in r["warnings"]:
             warnings.append(f"script '{r['name']}' line {w['line']}: {w['msg']}")
     for i, s in enumerate(scenes):
-        d, e = export_scene(s, i, meshes, warnings, sounds, scenes, scripts, project.get("anims") or [])
+        d, e = export_scene(s, i, meshes, warnings, sounds, scenes, scripts, project.get("anims") or [],
+                            rpg=project.get("style") == "rpg")
         parts.append(d)
         scene_entries.append(e)
 

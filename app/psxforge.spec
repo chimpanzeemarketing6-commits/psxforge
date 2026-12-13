@@ -11,6 +11,7 @@ datas = [
     (os.path.join(ROOT, "runtime"), "runtime"),
     (os.path.join(ROOT, "projects", "demo"), "projects/demo"),
     (os.path.join(ROOT, "projects", "scripting_demo"), "projects/scripting_demo"),
+    (os.path.join(ROOT, "projects", "rpg_lantern"), "projects/rpg_lantern"),
     (os.path.join(ROOT, "app", "icon.png"), "app"),
     (os.path.join(ROOT, "README.md"), "."),
     (os.path.join(ROOT, "LICENSE"), "."),
