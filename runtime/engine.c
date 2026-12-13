@@ -1210,45 +1210,57 @@ static void respawn(void) {
 }
 
 /* ---- memory card ----------------------------------------------------- *
- * The save record lives in RAM (save_rec / save_ok) and is read from the
+ * The save file (all slots) lives in RAM (card_buf) and is read from the
  * card when the title screen opens. BIOS file calls block while the card
  * works (about a second for a write on hardware). */
 #define CARD_FREAD     0x1
 #define CARD_FWRITE    0x2
 #define CARD_FCREATE   0x200
 #define CARD_BLOCKS(n) ((n) << 16)
-#define CARD_BYTES     512             /* header 256 + record, 128-byte frames */
+#define CARD_BYTES     (256 + SAVE_SLOTS * SAVE_SLOT_BYTES)   /* header + slots, 128-byte frames */
 
-static uint32_t card_buf[CARD_BYTES / 4];
+static uint32_t card_buf[CARD_BYTES / 4];   /* the save file as on the card: all slots */
 static int32_t globals[SAVE_GLOBALS];
-static int32_t save_rec[SAVE_INTS];
-static int save_ok, title_sel;
+static int save_ok, title_sel, cur_slot;    /* save_ok: some slot holds a save */
+static int card_file_ok;                    /* the save file on the card is ours and complete */
+
+static int32_t *slot_rec(int k) { return (int32_t *)((uint8_t *)card_buf + 256 + k * SAVE_SLOT_BYTES); }
+static int slot_used(int k) {
+	if (k < 0 || k >= SAVE_SLOTS) return 0;
+	const int32_t *r = slot_rec(k);
+	return r[0] == SAVE_MAGIC && r[1] >= 0 && r[1] < pf_game.nscenes;
+}
 
 static void card_read_save(void) {
-	save_ok = 0;
+	save_ok = 0; card_file_ok = 0;
+	memset(card_buf, 0, CARD_BYTES);
 	if (!(pf_game.flags & GAME_SAVES)) return;
 	int fd = open(pf_save_name, CARD_FREAD);
 	if (fd < 0) return;
 	int n = read(fd, card_buf, CARD_BYTES);
 	close(fd);
 	const uint8_t *b = (const uint8_t *)card_buf;
-	if (n != CARD_BYTES || b[0] != 'S' || b[1] != 'C') return;
-	memcpy(save_rec, b + 256, sizeof save_rec);
-	if (save_rec[0] != SAVE_MAGIC || save_rec[1] < 0 || save_rec[1] >= pf_game.nscenes) return;
-	save_ok = 1;
+	if (n != CARD_BYTES || b[0] != 'S' || b[1] != 'C') { memset(card_buf, 0, CARD_BYTES); return; }
+	card_file_ok = 1;
+	/* CONTINUE picks the slot saved last */
+	int best = -1;
+	for (int k = 0; k < SAVE_SLOTS; k++)
+		if (slot_used(k) && (best < 0 || slot_rec(k)[5] > slot_rec(best)[5])) best = k;
+	if (best >= 0) { save_ok = 1; cur_slot = best; }
 }
 
-/* Saves progress as "at the start of scene `scene_no`". 1 if the card took it. */
+/* Saves progress in the current slot as "at the start of scene `scene_no`". 1 if the card took it. */
 static int card_write_save(int scene_no) {
 	if (!(pf_game.flags & GAME_SAVES)) return 0;
-	save_rec[0] = SAVE_MAGIC; save_rec[1] = scene_no;
-	save_rec[2] = lives; save_rec[3] = coins; save_rec[4] = score;
-	memcpy(save_rec + 5, globals, sizeof globals);
+	int32_t seq = 0;
+	for (int k = 0; k < SAVE_SLOTS; k++) if (slot_used(k) && slot_rec(k)[5] > seq) seq = slot_rec(k)[5];
+	int32_t *r = slot_rec(cur_slot);
+	r[0] = SAVE_MAGIC; r[1] = scene_no;
+	r[2] = lives; r[3] = coins; r[4] = score; r[5] = seq + 1;
+	memcpy(r + 6, globals, sizeof globals);
 	save_ok = 1;
 	uint8_t *b = (uint8_t *)card_buf;
-	memset(b, 0, CARD_BYTES);
 	memcpy(b, pf_save_head, 256);
-	memcpy(b + 256, save_rec, sizeof save_rec);
 	int fd = open(pf_save_name, CARD_FWRITE);
 	if (fd < 0) {
 		fd = open(pf_save_name, CARD_FCREATE | CARD_BLOCKS(1));
@@ -1256,14 +1268,24 @@ static int card_write_save(int scene_no) {
 		fd = open(pf_save_name, CARD_FWRITE);
 	}
 	if (fd < 0) return 0;
-	int n = write(fd, b, CARD_BYTES);
+	int n, want;
+	if (card_file_ok) {          /* only this slot's frames: a card write blocks the game */
+		lseek(fd, 256 + cur_slot * SAVE_SLOT_BYTES, 0);
+		want = SAVE_SLOT_BYTES;
+		n = write(fd, b + 256 + cur_slot * SAVE_SLOT_BYTES, want);
+	} else {                     /* new or foreign file: write it all once */
+		want = CARD_BYTES;
+		n = write(fd, b, want);
+		card_file_ok = n == want;
+	}
 	close(fd);
-	return n == CARD_BYTES;
+	return n == want;
 }
 
 static void apply_save(void) {
-	lives = save_rec[2]; coins = save_rec[3]; score = save_rec[4];
-	memcpy(globals, save_rec + 5, sizeof globals);
+	const int32_t *r = slot_rec(cur_slot);
+	lives = r[2]; coins = r[3]; score = r[4];
+	memcpy(globals, r + 6, sizeof globals);
 }
 
 static void hurt_player(void) {
@@ -1609,11 +1631,11 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 		return spawn_obj(s->strings[a[0]], a[1], -a[2], -a[3]);
 	case 26: return card_write_save(scene_idx);
 	case 27:
-		if (!save_ok) return 0;
+		if (!slot_used(cur_slot)) return 0;
 		apply_save();
-		pending_scene = save_rec[1];
+		pending_scene = slot_rec(cur_slot)[1];
 		return 1;
-	case 28: return save_ok;
+	case 28: return slot_used(cur_slot);
 	case 29: return (uint32_t)a[0] < SAVE_GLOBALS ? globals[a[0]] : 0;
 	case 30: if ((uint32_t)a[0] < SAVE_GLOBALS) globals[a[0]] = a[1]; return 0;
 	case 31: anim_play(a[0], 1); return 0;
@@ -1634,6 +1656,9 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 		if (a[2] >= 0 && a[2] < s->nstrings) text(a[0], a[1], "%s", s->strings[a[2]]);
 		return 0;
 	case 41: text(a[0], a[1], "%d", (int)a[2]); return 0;
+	case 43: if (a[0] >= 0 && a[0] < SAVE_SLOTS) cur_slot = a[0]; return cur_slot;
+	case 44: return slot_used(a[0]);
+	case 45: return slot_used(a[0]) && (uint32_t)a[1] < SAVE_GLOBALS ? slot_rec(a[0])[6 + a[1]] : 0;
 	case 42:
 		if (win_n < MAX_WIN && a[2] > 0 && a[3] > 0) {
 			win_r[win_n][0] = a[0]; win_r[win_n][1] = a[1]; win_r[win_n][2] = a[2]; win_r[win_n][3] = a[3]; win_n++;
@@ -1643,7 +1668,7 @@ __attribute__((noinline)) static int32_t builtin(int id, int self, const PFScrip
 	return 0;
 }
 
-static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4 };
+static const uint8_t builtin_nargs[] = { 1, 1, 1, 2, 2, 3, 1, 1, 2, 2, 1, 1, 1, 1, 2, 1, 0, 0, 1, 1, 2, 2, 1, 3, 1, 4, 0, 0, 0, 1, 2, 1, 1, 1, 2, 2, 0, 0, 1, 1, 3, 3, 4, 1, 1, 2 };
 
 static void script_fail(int ent, const PFScript *s, const char *why, int pc) {
 	printf("script error: %s in '%s' (object %d, at %d)\n", why, s->name, ent, pc);
@@ -2117,7 +2142,7 @@ static void start_game(void) {
 static void continue_game(void) {
 	apply_save();
 	scripts_off = 0;
-	scene_load(save_rec[1]);
+	scene_load(slot_rec(cur_slot)[1]);
 	snap_camera();
 	state = ST_PLAY;
 }

@@ -15,10 +15,11 @@ export const VM_CYCLES_PER_OP = 90;   // ~60 instructions (all-in, incl. builtin
 export const scriptLoadPct = ops => Math.round(ops * VM_CYCLES_PER_OP * 100 / (33868800 / 60));
 
 const FP = 8, COYOTE = 6, JUMP_BUFFER = 6, SCREEN_W = 320;
-// Memory card (engine.c card_*): the save is a list of SAVE_INTS numbers.
-export const SAVE_GLOBALS = 32;
-export const SAVE_MAGIC = 0x31534650;
-const SAVE_CALL = /\b(save_game|load_game|has_save)\s*\(/;
+// Memory card (engine.c card_*): the save file is SAVE_SLOTS records of SAVE_INTS numbers
+// (magic, scene, lives, coins, score, seq, globals...), kept as one flat list.
+export const SAVE_GLOBALS = 256, SAVE_SLOTS = 3, SAVE_INTS = 6 + SAVE_GLOBALS;
+export const SAVE_MAGIC = 0x32534650;
+const SAVE_CALL = /\b(save_game|load_game|has_save|save_slot|slot_used|peek_save)\s*\(/;
 export function usesCard(project) {
   if (project.saves === "continue" || project.saves === "auto") return true;
   return (project.scripts || []).some(sc => SAVE_CALL.test(sc.source || ""));
@@ -70,8 +71,8 @@ export class Game {
     this.storage = opts.storage || null;
     this.cardOn = usesCard(project);
     this.globals = new Int32Array(SAVE_GLOBALS);
-    this.saveRec = new Int32Array(5 + SAVE_GLOBALS);
-    this.saveOk = false;
+    this.card = new Int32Array(SAVE_SLOTS * SAVE_INTS);   // engine.c card_buf (the slots)
+    this.saveOk = false; this.curSlot = 0;
     this.titleSel = 0;
     this.frame = 0; this.timer = 0;
     this.prev = {};
@@ -698,29 +699,39 @@ export class Game {
   }
 
   // ---- memory card (engine.c card_read_save / card_write_save / apply_save)
+  slotRec(k) { return this.card.subarray(k * SAVE_INTS, (k + 1) * SAVE_INTS); }
+  slotUsed(k) {
+    if (!(k >= 0 && k < SAVE_SLOTS)) return false;
+    const r = this.slotRec(k);
+    return r[0] === SAVE_MAGIC && r[1] >= 0 && r[1] < this.scenes.length;
+  }
   readSave() {
     this.saveOk = false;
+    this.card.fill(0);
     if (!this.cardOn || !this.storage) return;
     const r = this.storage.load();
-    if (!r || r.length !== this.saveRec.length) return;
-    this.saveRec.set(r);
-    if (this.saveRec[0] !== SAVE_MAGIC || this.saveRec[1] < 0 || this.saveRec[1] >= this.scenes.length) return;
-    this.saveOk = true;
+    if (!r || r.length !== this.card.length) return;
+    this.card.set(r);
+    let best = -1;
+    for (let k = 0; k < SAVE_SLOTS; k++) if (this.slotUsed(k) && (best < 0 || this.slotRec(k)[5] > this.slotRec(best)[5])) best = k;
+    if (best >= 0) { this.saveOk = true; this.curSlot = best; }
   }
 
   writeSave(sceneNo) {
     if (!this.cardOn) return 0;
-    const r = this.saveRec;
-    r[0] = SAVE_MAGIC; r[1] = sceneNo; r[2] = this.lives; r[3] = this.coins; r[4] = this.score;
-    r.set(this.globals, 5);
+    let seq = 0;
+    for (let k = 0; k < SAVE_SLOTS; k++) if (this.slotUsed(k) && this.slotRec(k)[5] > seq) seq = this.slotRec(k)[5];
+    const r = this.slotRec(this.curSlot);
+    r[0] = SAVE_MAGIC; r[1] = sceneNo; r[2] = this.lives; r[3] = this.coins; r[4] = this.score; r[5] = seq + 1;
+    r.set(this.globals, 6);
     this.saveOk = true;
-    return this.storage && this.storage.save(Array.from(r)) ? 1 : 0;
+    return this.storage && this.storage.save(Array.from(this.card)) ? 1 : 0;
   }
 
   applySave() {
-    const r = this.saveRec;
+    const r = this.slotRec(this.curSlot);
     this.lives = r[2]; this.coins = r[3]; this.score = r[4];
-    this.globals.set(r.subarray(5));
+    this.globals.set(r.subarray(6));
   }
 
   startGame() {
@@ -735,7 +746,7 @@ export class Game {
   continueGame() {
     this.applySave();
     this.scriptsOff = false;
-    this.load(this.saveRec[1]); this.snapCamera();
+    this.load(this.slotRec(this.curSlot)[1]); this.snapCamera();
     this.state = ST.PLAY;
   }
 

@@ -89,8 +89,8 @@ BUILTINS = {
     "save_game":    (26, 0, (), (), "save_game(): save progress (this stage, lives, coins, score, globals) to the memory card; true if it worked"),
     "load_game":    (27, 0, (), (), "load_game(): load the save and go to its stage; false if there is none"),
     "has_save":     (28, 0, (), (), "has_save(): is there a save on the memory card"),
-    "get_global":   (29, 1, (), (), "get_global(i): one of 32 values (0-31) that last across stages and are saved with save_game()"),
-    "set_global":   (30, 2, (), (), "set_global(i, v): set global value i (0-31); a new game clears them"),
+    "get_global":   (29, 1, (), (), "get_global(i): one of 256 values (0-255) that last across stages and are saved with save_game()"),
+    "set_global":   (30, 2, (), (), "set_global(i, v): set global value i (0-255); a new game clears them"),
     "play_anim":    (31, 1, (), (), "play_anim(obj): play the object's animation from the start"),
     "stop_anim":    (32, 1, (), (), "stop_anim(obj): pause the object's animation where it is"),
     "anim_playing": (33, 1, (), (), "anim_playing(obj): is its animation running (a 'once' clip stops at the end)"),
@@ -103,6 +103,9 @@ BUILTINS = {
     "draw_text":    (40, 3, (2,), (), 'draw_text(x, y, "TEXT"): text on screen this frame (8x8 letters, screen 320x240)'),
     "draw_num":     (41, 3, (), (), "draw_num(x, y, n): a number on screen this frame"),
     "draw_box":     (42, 4, (), (), "draw_box(x, y, w, h): a menu window on screen this frame (text goes on top)"),
+    "save_slot":    (43, 1, (), (), "save_slot(n): use save slot n (0-2) for save_game(), load_game() and has_save(); returns the slot"),
+    "slot_used":    (44, 1, (), (), "slot_used(n): does save slot n (0-2) hold a save"),
+    "peek_save":    (45, 2, (), (), "peek_save(n, i): global i stored in save slot n, without loading it (0 if empty)"),
 }
 BUILTIN_DEFAULTS = {"message": {1: 180}}
 DRAW_TEXT_MAX = 40   # characters in one draw_text()

@@ -69,11 +69,12 @@ for (let i = 0, cur2 = 0, hold2 = 0; i < inputs.length; i++) {
 
 // memory card: $PARITY_CARD names a card file both sides start from (made if
 // missing). The C run writes it; game.js gets a copy of how it was before.
-const SAVE_INTS = 37;
+const SAVE_INTS = 262, SAVE_SLOTS = 3, SLOT_BYTES = 1152, CARD_BYTES = 256 + SAVE_SLOTS * SLOT_BYTES;   // engine.h
 const cardFile = process.env.PARITY_CARD || path.join(fs.mkdtempSync("/tmp/pfcard"), "card.mcd");
 const decodeCard = buf => {
-  if (!buf || buf.length < 256 + SAVE_INTS * 4 || buf[0] !== 0x53 || buf[1] !== 0x43) return null;
-  return Array.from({ length: SAVE_INTS }, (_, k) => buf.readInt32LE(256 + k * 4));
+  // all slots as one flat list, like game.js keeps them
+  if (!buf || buf.length < CARD_BYTES || buf[0] !== 0x53 || buf[1] !== 0x43) return null;
+  return Array.from({ length: SAVE_SLOTS * SAVE_INTS }, (_, i) => buf.readInt32LE(256 + Math.floor(i / SAVE_INTS) * SLOT_BYTES + (i % SAVE_INTS) * 4));
 };
 const cardBefore = fs.existsSync(cardFile) ? fs.readFileSync(cardFile) : null;
 let jsCard = decodeCard(cardBefore), jsWrites = 0;
@@ -122,5 +123,5 @@ if (JSON.stringify(cCard) !== JSON.stringify(jsCard)) {
   console.log(`MISMATCH in the saved game:\n  C : ${cCard}\n  JS: ${jsCard}`);
   process.exit(1);
 }
-if (jsWrites || cCard) console.log(`card: ${jsWrites} saves this run, record ${cCard ? cCard.slice(1, 5).join(",") + " g0=" + cCard[5] : "none"}`);
+if (jsWrites || cCard) console.log(`card: ${jsWrites} saves this run, record ${cCard ? [0, 1, 2].map(k => cCard[k * SAVE_INTS] ? `slot ${k}: ` + cCard.slice(k * SAVE_INTS + 1, k * SAVE_INTS + 6).join(",") + " g0=" + cCard[k * SAVE_INTS + 6] : `slot ${k}: -`).join("; ") : "none"}`);
 console.log(`parity OK: ${inputs.length} frames, ${c.filter(l => l.startsWith("F ")).length} states identical${recorder ? `, ${recorded} script lines recorded` : ""}${diffs ? `, ${diffs} HUD differences` : ""}`);

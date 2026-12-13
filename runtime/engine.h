@@ -265,11 +265,14 @@ typedef struct {
 /* ---- Memory card (GAME_SAVES) ------------------------------------------ *
  * One 8 KB block, file pf_save_name ("bu00:BASLUS-....."). It starts with
  * pf_save_head: the 128-byte "SC" title frame (Shift-JIS title, icon CLUT)
- * and the 128-byte 16x16 icon frame. The save record follows at 256:
- * SAVE_INTS int32s = magic, scene, lives, coins, score, SAVE_GLOBALS globals. */
-#define SAVE_GLOBALS    32
-#define SAVE_INTS       (5 + SAVE_GLOBALS)
-#define SAVE_MAGIC      0x31534650     /* "PFS1" */
+ * and the 128-byte 16x16 icon frame. SAVE_SLOTS records follow at 256,
+ * SAVE_SLOT_BYTES apart: SAVE_INTS int32s = magic, scene, lives, coins,
+ * score, seq (higher = saved later), SAVE_GLOBALS globals. */
+#define SAVE_GLOBALS    256
+#define SAVE_SLOTS      3
+#define SAVE_INTS       (6 + SAVE_GLOBALS)
+#define SAVE_SLOT_BYTES 1152           /* SAVE_INTS * 4 rounded up to 128-byte frames */
+#define SAVE_MAGIC      0x32534650     /* "PFS2" */
 
 /* ---- Data on the CD (GAME_DISC_DATA) ----------------------------------- *
  * GAME.DAT holds raw arrays only (no pointers), each starting on a 2048-byte

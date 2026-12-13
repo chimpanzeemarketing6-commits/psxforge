@@ -46,7 +46,7 @@ GAME_SAVES = 0x04
 GAME_CONTINUE = 0x08
 GAME_AUTOSAVE = 0x10
 GAME_NO_HUD = 0x20
-SAVE_CALL = re.compile(r"\b(save_game|load_game|has_save)\s*\(")
+SAVE_CALL = re.compile(r"\b(save_game|load_game|has_save|save_slot|slot_used|peek_save)\s*\(")
 SPU_RAM = 0x7f000 - 0x1010   # bytes available for samples
 ONE = 4096
 
@@ -1037,7 +1037,7 @@ def game_flags(project):
 
 def uses_card(project):
     """The memory card is set up when Game settings turn saves on or a script
-    calls save_game() / load_game() / has_save(). (Mirrored in game.js.)"""
+    calls save_game(), load_game(), has_save() or a slot function. (Mirrored in game.js.)"""
     if (project.get("saves") or "") in ("continue", "auto"):
         return True
     return any(SAVE_CALL.search(sc.get("source", "")) for sc in project.get("scripts") or [])

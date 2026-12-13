@@ -188,6 +188,7 @@ static FILE *card_fp;
 #undef read
 #undef write
 #undef close
+#undef lseek
 void InitCARD(int pad_enable) { (void)pad_enable; card_inited |= 1; }
 void StartCARD(void) { card_inited |= 2; }
 void _bu_init(void) { card_inited |= 4; }
@@ -212,6 +213,10 @@ int card_write(int fd, const void *buf, size_t len) {
 	if (fd != 3 || !card_fp || (len & 127)) return -1;
 	card_writes++;
 	return (int)fwrite(buf, 1, len, card_fp);
+}
+int card_lseek(int fd, unsigned offset, int mode) {
+	if (fd != 3 || !card_fp || mode != 0 || (offset & 127)) return -1;   /* BIOS: frame-aligned, from the start */
+	return fseek(card_fp, (long)offset, SEEK_SET) ? -1 : (int)offset;
 }
 int card_close(int fd) { if (fd == 3 && card_fp) { fclose(card_fp); card_fp = 0; } return 0; }
 

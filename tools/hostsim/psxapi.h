@@ -11,7 +11,9 @@ int card_open(const char *path, int mode);
 int card_read(int fd, void *buf, size_t len);
 int card_write(int fd, const void *buf, size_t len);
 int card_close(int fd);
+int card_lseek(int fd, unsigned offset, int mode);
 #define open card_open
 #define read card_read
 #define write card_write
 #define close card_close
+#define lseek card_lseek
